@@ -169,15 +169,46 @@ class TestMusicLibraryProcessor:
         assert not_in_title == ""
         assert in_title == ""
 
-    def test_split_artists_by_title_no_removal_when_no_retained(self, default_processor_config):
-        """Test no removal when all artists would be removed."""
+    def test_split_artists_by_title_all_removed_when_all_in_title(self, default_processor_config):
+        """When every artist already appears in the title, nothing should be left to append."""
         config = {}
         processor = MusicLibraryProcessor(config)
 
-        # Artist appears in title, but no other artists to retain
+        # Single artist, already named in the title
         not_in_title, in_title = processor._split_artists_by_title("Test Song by Artist", "Artist")
-        assert not_in_title == "Artist"  # Should keep original since no retained artists
+        assert not_in_title == ""  # Nothing left to add - title already names it
         assert in_title == "Artist"
+
+    def test_split_artists_by_title_all_removed_multiple_artists(self, default_processor_config):
+        """Same as above but with multiple artists, all already named in the title."""
+        config = {}
+        processor = MusicLibraryProcessor(config)
+
+        not_in_title, in_title = processor._split_artists_by_title(
+            "Song (Artist1 & Artist2 Bootleg)", "Artist1, Artist2"
+        )
+        assert not_in_title == ""
+        assert in_title == "Artist1, Artist2"
+
+    def test_split_artists_by_title_none_in_title_unaffected(self, default_processor_config):
+        """Regular case: no artist appears in the title - full sync behaviour is unchanged."""
+        config = {}
+        processor = MusicLibraryProcessor(config)
+
+        not_in_title, in_title = processor._split_artists_by_title("Test Song", "Artist")
+        assert not_in_title == "Artist"
+        assert in_title == ""
+
+    def test_split_artists_by_title_case_insensitive_match(self, default_processor_config):
+        """Artist matching against the title ignores case (e.g. ARCASIA vs Arcasia)."""
+        config = {}
+        processor = MusicLibraryProcessor(config)
+
+        not_in_title, in_title = processor._split_artists_by_title(
+            "Song (Arcasia Remix)", "ARCASIA"
+        )
+        assert not_in_title == ""
+        assert in_title == "ARCASIA"
 
     def test_split_artists_by_title_partial_removal(self, default_processor_config):
         """Test partial removal when some artists are duplicated."""
@@ -347,6 +378,76 @@ class TestMusicLibraryProcessor:
         assert track_disabled.artists == "Dazza, Subsonic"
         assert track_disabled.enhanced_title == "Party (Subsonic mix) - Dazza, Subsonic [Am]"
 
+    def test_remove_artists_in_title_all_artists_already_present(self):
+        """When every artist is already named in the title, no ' - Artist' suffix is added."""
+        track = create_track(
+            track_id="test_id",
+            title="Song (Subsonic Bootleg)",
+            artists="Subsonic",
+            key="Am",
+            original_title="Song (Subsonic Bootleg)",
+        )
+
+        config = {
+            "add_key_to_title": True,
+            "add_artist_to_title": True,
+            "remove_artists_in_title": True,
+        }
+        processor = MusicLibraryProcessor(config)
+        processor.process_track(track)
+
+        # Artist field is untouched; the title just gets the key, no duplicate artist suffix
+        assert track.artists == "Subsonic"
+        assert track.enhanced_title == "Song (Subsonic Bootleg) [Am]"
+
+    def test_reprocessing_already_deduplicated_title_does_not_double_key(self):
+        """Regression: a title already cleaned to '(Tag) [Key]' (no trailing artist,
+        because the artist was already named in the tag) must not gain a second
+        [Key] when de-enhanced and re-enhanced on a later sync run."""
+        processor = MusicLibraryProcessor(
+            {
+                "add_key_to_title": True,
+                "add_artist_to_title": True,
+                "remove_artists_in_title": True,
+            }
+        )
+
+        mock_collection = Mock()
+        track = create_track(
+            track_id="1",
+            title="Barbatuques - Baiana (10xx Drum And Bass Bootleg) [Ebm]",
+            artists="10xx",
+            key="Ebm",
+        )
+        mock_collection.get_all_tracks.return_value = [track]
+        processor.set_original_titles(mock_collection)
+
+        processor.process_track(track)
+
+        assert track.enhanced_title == "Barbatuques - Baiana (10xx Drum And Bass Bootleg) [Ebm]"
+
+    def test_remove_artists_in_title_no_artist_in_title_unaffected(self):
+        """Regression: when the title doesn't already contain the artist, normal
+        sync behaviour (appending ' - Artist') must be unchanged by the fix."""
+        track = create_track(
+            track_id="test_id",
+            title="Song Title",
+            artists="Some Artist",
+            key="Am",
+            original_title="Song Title",
+        )
+
+        config = {
+            "add_key_to_title": True,
+            "add_artist_to_title": True,
+            "remove_artists_in_title": True,
+        }
+        processor = MusicLibraryProcessor(config)
+        processor.process_track(track)
+
+        assert track.artists == "Some Artist"
+        assert track.enhanced_title == "Song Title - Some Artist [Am]"
+
     def test_print_artist_only_changes(self, capsys):
         """Test print output when only artists change (not title)."""
         config = {
@@ -397,11 +498,12 @@ class TestMusicLibraryProcessor:
                 title="Be There ft. Ayah Marar - T & Sugah [Dm]",
                 artists="T & Sugah",  # "Sugah" should match "T & Sugah"
             ),
-            # Pattern 6: No match, should not clean
+            # Pattern 6: Artist suffix doesn't match - left alone, but the trailing
+            # [Key] is always ours and is still stripped regardless
             create_track(
                 track_id="6",
                 title="Song Title - Different Artist [Am]",
-                artists="Main Artist",  # No match, should not clean
+                artists="Main Artist",  # No match, suffix should not clean
             ),
             # Pattern 7: Already clean, should remain unchanged
             create_track(track_id="7", title="Clean Song", artists="Artist Name"),
@@ -428,7 +530,7 @@ class TestMusicLibraryProcessor:
             ("Kojak", "Bigphones, Groove Guide"),  # Should remove " - Bigphones, Groove Guide [Cm]"
             ("24 Hours", "Agent Sumo"),  # Should remove " - Agent Sumo"
             ("Be There ft. Ayah Marar", "T & Sugah"),  # Should remove " - T & Sugah [Dm]"
-            ("Song Title - Different Artist [Am]", "Main Artist"),  # Should NOT clean (no match)
+            ("Song Title - Different Artist", "Main Artist"),  # Key stripped, suffix untouched
             ("Clean Song", "Artist Name"),  # Already clean
             ("Stars On The Roof (ft. MoMo)", "MoMo, Alcemist"),  # Should remove both suffixes
         ]

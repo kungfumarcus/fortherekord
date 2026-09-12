@@ -120,14 +120,17 @@ class MusicLibraryProcessor:
         artists_not_in_title = []
         artists_in_title = []
 
+        title_lower = title.lower()
         for artist in [a.strip() for a in artists.split(",")]:
-            if artist in title:
+            if artist.lower() in title_lower:
                 artists_in_title.append(artist)
             else:
                 artists_not_in_title.append(artist)
 
-        # Only return filtered artists if some remain
-        not_in_title_str = ", ".join(artists_not_in_title) if artists_not_in_title else artists
+        # If every artist is already named in the title, there is nothing left to
+        # append - returning the unfiltered `artists` here would re-add exactly the
+        # names the title already contains.
+        not_in_title_str = ", ".join(artists_not_in_title)
         in_title_str = ", ".join(artists_in_title)
 
         return not_in_title_str, in_title_str
@@ -171,7 +174,13 @@ class MusicLibraryProcessor:
         if not title:
             return title
 
-        clean_title = title
+        # The trailing "[Key]" is always something *we* added (add_key_to_title), so
+        # it is always safe to strip regardless of what precedes it. Requiring a
+        # recognized artist right before it (as the old combined regex did) meant a
+        # key with no matching "- Artist" in front - e.g. a title already de-duplicated
+        # to "... (Some Bootleg) [Key]" - was never stripped, so process_track just
+        # appended a second "[Key]" on top of it each run.
+        clean_title = re.sub(r"\s*\[([A-G][#b]?/?[m]?)\]$", "", title)
 
         # Split artist field into individual artists if provided
         individual_artists = []
@@ -182,61 +191,10 @@ class MusicLibraryProcessor:
             )
             individual_artists = [a.strip() for a in artists_split if a.strip()]
 
-        # Keep removing patterns from the end - process " - Artist [Key]" and " - Artist" first
+        # Keep removing " - anything" from the end while the suffix matches a known artist
         while True:
             changed = False
 
-            # Pattern 1: Remove " - anything [Key]" at the end
-            end_with_key = r"^(.+) - (.+?) \[([A-G][#b]?/?[m]?)\]$"
-            match = re.match(end_with_key, clean_title)
-            if match:
-                suffix_part = match.group(2).strip()
-
-                if not individual_artists and not artists:
-                    # Artist field is empty: strip only the [Key] suffix, keeping
-                    # " - Artist" so process_track can extract the artist next run.
-                    # Without this, accumulated [Key][Key]... builds up each run.
-                    clean_title = f"{match.group(1)} - {match.group(2)}"
-                    changed = True
-                    continue
-
-                # Check if the suffix appears in any individual artist
-                # OR matches the full artist field
-                should_remove = False
-
-                # Check individual artists
-                for artist in individual_artists:
-                    if suffix_part.lower() in artist.lower():
-                        should_remove = True
-                        break
-
-                # Check full artist field (case-insensitive)
-                if not should_remove and artists and suffix_part.lower() == artists.lower():
-                    should_remove = True
-
-                # Check if suffix is multiple artists (e.g. "Artist1, Artist2") all of
-                # which are in the known artist list — single-artist check above misses this
-                if not should_remove and individual_artists:
-                    suffix_parts = [
-                        a.strip()
-                        for a in re.split(
-                            r",\s*|&\s*|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+",
-                            suffix_part,
-                        )
-                        if a.strip()
-                    ]
-                    if len(suffix_parts) > 1 and all(
-                        any(sp.lower() in ia.lower() for ia in individual_artists)
-                        for sp in suffix_parts
-                    ):
-                        should_remove = True
-
-                if should_remove:
-                    clean_title = match.group(1)
-                    changed = True
-                    continue
-
-            # Pattern 2: Remove " - anything" if the suffix appears in ANY artist
             end_pattern = r"^(.+) - (.+?)$"
             match = re.match(end_pattern, clean_title)
             if match:
