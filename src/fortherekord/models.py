@@ -117,7 +117,7 @@ class Collection:
         """Create a Collection from playlists, automatically calculating tracks dictionary."""
         tracks = {}
 
-        def add_tracks_recursively(playlist_list: List[Playlist]):
+        def add_tracks_recursively(playlist_list: List[Playlist]) -> None:
             for playlist in playlist_list:
                 for track in playlist.tracks:
                     if track.id not in tracks:

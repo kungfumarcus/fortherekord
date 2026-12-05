@@ -9,7 +9,7 @@ from typing import List, Any, Optional
 
 from pyrekordbox import Rekordbox6Database
 
-from rekordboxkit.content import artist_name, key_name
+from rekordboxkit.content import artist_name as content_artist_name, key_name
 from rekordboxkit.session import RekordboxSession
 
 from .models import Track, Playlist, Collection
@@ -70,7 +70,7 @@ class RekordboxLibrary(MusicLibrary):
             Track object
         """
         current_title = content.Title or ""
-        current_artist = artist_name(content)
+        current_artist = content_artist_name(content)
 
         return Track(
             id=str(content.ID),
@@ -192,26 +192,31 @@ class RekordboxLibrary(MusicLibrary):
             if playlist.children:
                 playlist.children.sort(key=lambda p: seq_map[p.id])
 
-        # Warn about empty smart playlists
-        if empty_smart_playlists:
-            print()
-            print(f"WARNING: Found {len(empty_smart_playlists)} smart playlist(s) with 0 tracks:")
-            for rb_pl in empty_smart_playlists:
-                # Build full path for display
-                parent_chain: list = []
-                current = rb_pl.Parent
-                while current:
-                    parent_chain.insert(0, current.Name)
-                    current = current.Parent if hasattr(current, "Parent") else None
-                full_path = " / ".join(parent_chain + [rb_pl.Name]) if parent_chain else rb_pl.Name
-                print(f"  - {full_path}")
-            print("These playlists will be skipped during sync.")
-            print("This may be due to a pyrekordbox bug with MyTag smart playlists.")
-            print("Try recreating these playlists in Rekordbox to fix the issue.")
-            print()
+        self._warn_empty_smart_playlists(empty_smart_playlists)
 
         root_playlists = [p for p in all_playlists if p.parent_id is None]
         return Collection(playlists=root_playlists, tracks=track_map)
+
+    @staticmethod
+    def _warn_empty_smart_playlists(empty_smart_playlists: List[Any]) -> None:
+        """Print a warning listing smart playlists that came back with no tracks."""
+        if not empty_smart_playlists:
+            return
+        print()
+        print(f"WARNING: Found {len(empty_smart_playlists)} smart playlist(s) with 0 tracks:")
+        for rb_pl in empty_smart_playlists:
+            # Build full path for display
+            parent_chain: list = []
+            current = rb_pl.Parent
+            while current:
+                parent_chain.insert(0, current.Name)
+                current = current.Parent if hasattr(current, "Parent") else None
+            full_path = " / ".join(parent_chain + [rb_pl.Name]) if parent_chain else rb_pl.Name
+            print(f"  - {full_path}")
+        print("These playlists will be skipped during sync.")
+        print("This may be due to a pyrekordbox bug with MyTag smart playlists.")
+        print("Try recreating these playlists in Rekordbox to fix the issue.")
+        print()
 
     def create_playlist(self, name: str, tracks: List[Track]) -> str:
         """Create playlist - not supported (read-only)."""

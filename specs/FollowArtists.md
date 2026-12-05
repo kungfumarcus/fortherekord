@@ -1,27 +1,30 @@
 # Follow Artists Specification
 
 ## Scope
-Analyze successfully matched tracks to identify popular artists and automatically follow them using any music platform adapter.
+Follow artists on Spotify that have enough matched tracks in the synced playlists, and
+undo FTR's own follows when they no longer qualify.
 
 ## Out of Scope
 - Artist analysis from unmatched tracks
 - Manual artist selection or curation
-- Artist unfollowing functionality
+- Unfollowing artists the user followed themselves
 
 ## Function Points
 
 ### Configuration Inputs
-- **artist_follow_threshold**: Minimum number of unique tracks required to follow an artist
+- **spotify.follow_threshold**: Minimum number of matched tracks to follow an artist. Artist following only runs when this is set
 
 ### Artist Analysis Algorithm
-- Load track mapping data from RekordBoxSpotifyMapping.json created by [FileMatching.md](FileMatching.md)
-- Extract successfully matched tracks (target_track_id not null)
-- Count unique track occurrences per target platform artist
-- Identify artists meeting the configured threshold
+- Runs at the end of each sync, over the tracks in the synced playlists
+- Take each track's matched Spotify track (target_track_id not null) from the mapping cache
+- Artist IDs per Spotify track are cached in the mapping entry (`"art": [...]`), looked up (50 per request) only when missing
+- Count unique matched Spotify tracks per Spotify artist; artists at or above the threshold qualify
 
 ### Following Operations
-- Retrieve currently followed artists using target platform adapter (see [MusicLibraryInterface.md](MusicLibraryInterface.md))
-- Filter candidate artists to exclude already followed artists
-- Follow qualifying artists using target platform adapter
-- Log newly followed artists and skip already followed artists
-- Report follow statistics: candidates analyzed, already followed, newly followed
+- FTR's own follows are recorded in `FollowedArtists.json` (config folder): `followed` (FTR followed them) and `declined` (FTR followed them, then the user unfollowed)
+- Check which qualifying and FTR-followed artists the user currently follows (40 per request)
+- An FTR-followed artist the user no longer follows moves to `declined` and is never followed again
+- Follow qualifying artists that aren't followed and aren't declined; add them to `followed`
+- Unfollow artists in `followed` that no longer qualify; remove them from `followed`
+- Artists the user followed themselves are never unfollowed
+- Log each follow and unfollow with the artist's name; dry-run reports only

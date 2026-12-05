@@ -8,8 +8,11 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional
 import click
 
+from .artist_follower import ArtistFollower
+from .match_review import DEFAULT_MAX_UNLIKES_PER_SYNC, DEFAULT_REVIEW_PLAYLIST, MatchReviewer
 from .models import Playlist, Track, Collection
 from .rekordbox_library import RekordboxLibrary
+from .spotify_account import SpotifyAccount
 from .spotify_library import SpotifyLibrary
 from .mapping_cache import MappingCache
 
@@ -26,7 +29,7 @@ class Progress:
         return int((self.current - 1) / self.total * 100) if self.total > 0 else 0
 
 
-class PlaylistSyncService:  # pylint: disable=too-few-public-methods
+class PlaylistSyncService:  # pylint: disable=too-few-public-methods,too-many-instance-attributes
     """Synchronizes playlists from Rekordbox to Spotify."""
 
     def __init__(
@@ -53,6 +56,25 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods
 
         # Initialize mapping cache
         self.mapping_cache = MappingCache()
+
+        # Matches are reviewed through Liked Songs: FTR likes what it matches, and an
+        # unliked match is rejected. New matches FTR liked go in the review playlist.
+        spotify_config = config.get("spotify", {})
+        account = SpotifyAccount(spotify)
+        self.reviewer = MatchReviewer(
+            account,
+            self.mapping_cache,
+            spotify_config.get("review_playlist", DEFAULT_REVIEW_PLAYLIST),
+            spotify_config.get("max_unlikes_per_sync", DEFAULT_MAX_UNLIKES_PER_SYNC),
+        )
+        # Artist following is on when follow_threshold is set
+        threshold = spotify_config.get("follow_threshold")
+        self.follower = (
+            ArtistFollower(account, self.mapping_cache, int(threshold)) if threshold else None
+        )
+
+        # Spotify track ID -> True if picked by the user, for matches made this sync
+        self.new_matches: Dict[str, bool] = {}
 
     def clear_cache(self, algorithm: Optional[str] = None) -> None:
         """Clear the mapping cache."""
@@ -83,11 +105,21 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods
             click.echo("DRY RUN MODE - Previewing changes without making them")
             click.echo()
 
-        spotify_playlists = self.spotify.get_playlists(prefix=self.playlist_prefix)
-        spotify_playlist_map = {p.name: p for p in spotify_playlists}
-
         # Process all playlists recursively (including children)
         all_playlists = self._get_all_playlists_recursive(collection.playlists)
+        synced_tracks = list({t.id: t for p in all_playlists for t in p.tracks}.values())
+
+        # Matches the user unliked are rejected, so they're searched again below
+        self.reviewer.reject_unliked(synced_tracks, dry_run)
+        self.new_matches = {}
+
+        # The review playlist must never be treated as one of ours, even with a matching prefix
+        spotify_playlists = [
+            p
+            for p in self.spotify.get_playlists(prefix=self.playlist_prefix)
+            if p.name != self.reviewer.review_playlist_name
+        ]
+        spotify_playlist_map = {p.name: p for p in spotify_playlists}
 
         click.echo(
             f"Syncing {len(all_playlists)} playlists to "
@@ -104,6 +136,12 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods
         # Clean up orphaned Spotify playlists
         # (that have our prefix but no longer exist in Rekordbox)
         self._cleanup_orphaned_playlists(all_playlists, spotify_playlists, dry_run)
+
+        # Like the new matches (adding FTR's own picks to the review playlist)
+        self.reviewer.like_new_matches(self.new_matches, dry_run)
+
+        if self.follower:
+            self.follower.update(synced_tracks, dry_run)
 
         if dry_run:
             click.echo("DRY RUN COMPLETE - No changes were made to Spotify")
@@ -155,7 +193,7 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods
                     f"{rekordbox_playlist.full_name()} -> {spotify_name} "
                     f"(0/{total_tracks}) - delete"
                 )
-                if not (dry_run):
+                if not dry_run:
                     if not self.spotify.sp or not self.spotify.user_id:
                         raise RuntimeError("Spotify client not authenticated")
                     self.spotify.sp.current_user_unfollow_playlist(playlist_obj.id)
@@ -239,7 +277,10 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods
                 # Try matching (automatic first, then interactive if enabled and no match found)
                 while True:
                     spotify_id = self.spotify.search_track(
-                        track.original_title, track.original_artists, interactive
+                        track.original_title,
+                        track.original_artists,
+                        interactive,
+                        exclude_ids=self.mapping_cache.get_rejected(track.id),
                     )
 
                     # Handle special commands from interactive mode
@@ -252,6 +293,7 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods
                     # Normal result (ID or None), cache it and add to results
                     self._cache_track_result(track, spotify_id, interactive, dry_run)
                     if spotify_id:
+                        self.new_matches[spotify_id] = interactive
                         if not had_match_print:
                             print()  # terminate the nl=False header line
                             had_match_print = True
@@ -314,9 +356,7 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods
             raise RuntimeError("Spotify client not authenticated")
 
         # Create empty playlist
-        playlist = self.spotify.sp.current_user_playlist_create(
-            name=name, public=False
-        )
+        playlist = self.spotify.sp.current_user_playlist_create(name=name, public=False)
 
         playlist_id = playlist["id"]
 

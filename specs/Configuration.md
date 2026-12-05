@@ -43,7 +43,10 @@ processor:
 spotify:
   client_id: "your_spotify_client_id"         # MANDATORY if spotify section exists: Spotify app client ID
   client_secret: "your_spotify_client_secret" # MANDATORY if spotify section exists: Spotify app client secret
-  follow_threshold: 3                         # OPTIONAL: Follow artists if they appear in X or more liked tracks, defaults to 3
+  playlist_prefix: "rb "                      # MANDATORY for playlist sync: prefix of FTR's playlists
+  follow_threshold: 3                         # OPTIONAL: Follow artists with X or more matched tracks; no following if unset
+  review_playlist: "fortherekord review"      # OPTIONAL: Playlist FTR adds the new matches it liked to
+  max_unlikes_per_sync: 50                    # OPTIONAL: Above this many unliked matches in one sync, reject none and warn
 
 # Generic Playlist Sync Configuration (OPTIONAL)  
 sync_playlists:

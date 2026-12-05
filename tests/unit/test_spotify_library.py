@@ -66,8 +66,9 @@ class TestSpotifyLibrary:
         assert call_args[1]["client_secret"] == "test_client_secret"
         assert call_args[1]["redirect_uri"] == "http://127.0.0.1:8888/callback"
         assert call_args[1]["scope"] == (
-            "playlist-read-private playlist-modify-public "
-            "playlist-modify-private user-library-read"
+            "playlist-read-private playlist-modify-public playlist-modify-private "
+            "user-library-read user-library-modify user-read-private "
+            "user-follow-read user-follow-modify"
         )
         # Verify that cache_handler is used (not cache_path)
         assert "cache_handler" in call_args[1]
@@ -154,7 +155,9 @@ class TestSpotifyLibrary:
         result = client.search_track("Test Song", "Test Artist")
 
         assert result == "spotify_track_id_123"
-        mock_sp.search.assert_called_once_with(q="Test Song Test Artist", type="track", limit=5)
+        mock_sp.search.assert_called_once_with(
+            q="Test Song Test Artist", type="track", limit=5, market="from_token"
+        )
 
     def test_search_track_not_found(self, mock_spotify_client):
         """Test track search with no results."""

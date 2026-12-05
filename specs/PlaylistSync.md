@@ -47,6 +47,25 @@ Uses the generic music platform interface defined in [MusicLibraryInterface.md](
   - If exists: replace all tracks in existing playlist with new track list (this is faster than updating tracks individually)
   - Only operate on target playlists matching the configured prefix
 
+#### Match Review (through Liked Songs)
+- Invariant: every matched track in the synced playlists is liked on Spotify
+- **Before matching**, check the liked status of every matched track in the synced playlists:
+  - A match that is not liked was unliked by the user: record its Spotify ID as rejected for the Rekordbox track and mark it pending, so it is searched again this sync
+  - Searches never return a rejected Spotify ID for that Rekordbox track
+  - A rejected Spotify ID that is liked again is removed from the rejection lists
+  - If more than `spotify.max_unlikes_per_sync` (default 50) matches are unliked, reject none and warn
+- **After matching**, every new match that isn't liked is liked; those FTR picked automatically (not `--interactive`) are appended to the review playlist (`spotify.review_playlist`, default "fortherekord review"), created if missing. FTR never removes tracks from it
+- The review playlist is never treated as an orphaned prefixed playlist
+- Rejections are stored in the mapping cache (`"rej": [...]`) and survive `--remap`
+- Dry-run reports but never likes, rejects or edits playlists
+
+#### Fix Delisted Likes (`--fix-spotify-delisted`, separate run mode)
+- Read Liked Songs with `market=from_token`
+- Relinked track (`linked_from` set): like the live `id`, unlike the `linked_from.id`
+- Unplayable track (`is_playable: false`): search `isrc:<ISRC>` in the user's market; swap only if exactly one live, non-compilation, non-DJ-mix copy remains (preferring the same album name); otherwise report and leave it
+- Repoint mapping cache entries from the old ID to the new one
+- Log every swap to `DelistedFixLog.jsonl`; dry-run reports only
+
 #### Cleanup Phase
 - Identify target playlists with prefix that no longer exist in source
 - Delete these target playlists (safety: only those with matching prefix)
