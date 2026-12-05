@@ -144,6 +144,66 @@ def process_tracks(
             click.echo()
 
 
+def _process_collection(
+    config: Dict[str, Any], collection: Collection, rekordbox: RekordboxLibrary, dry_run: bool
+) -> bool:
+    """Run the title processor over the collection. Returns False if there are no tracks."""
+    # Set original titles by de-enhancing loaded titles (for Spotify matching)
+    processor_config = config.get("processor")
+    if processor_config:
+        processor = MusicLibraryProcessor(processor_config)
+    else:
+        # Even if processor is disabled, we still need to set original titles
+        MusicLibraryProcessor({}).set_original_titles(collection)
+
+    if not collection.get_all_tracks():
+        click.echo("No tracks found to process")
+        return False
+
+    if processor_config:
+        process_tracks(collection, rekordbox, processor, dry_run=dry_run)
+    else:
+        click.echo("Skipping track processing (processor is disabled)")
+        click.echo("No changes needed")
+    return True
+
+
+def _sync_spotify(
+    config: Dict[str, Any],
+    rekordbox: RekordboxLibrary,
+    collection: Collection,
+    dry_run: bool,
+    interactive: bool,
+    remap: Optional[str],
+) -> None:
+    """Authenticate with Spotify using OAuth and sync the playlists."""
+    try:
+        spotify_config = config.get("spotify", {})
+        if not spotify_config.get("client_id") or not spotify_config.get("client_secret"):
+            click.echo("Spotify credentials not configured")
+            click.echo(f"Please add spotify client_id and client_secret to {get_config_path()}")
+            return
+
+        spotify = SpotifyLibrary(
+            spotify_config["client_id"], spotify_config["client_secret"], config
+        )
+        click.echo(f"Authenticated with Spotify as user: {spotify.user_id}")
+        click.echo()
+
+        sync_service = PlaylistSyncService(rekordbox, spotify, config)
+
+        if remap is not None:
+            if remap == "":
+                sync_service.clear_cache()  # Clear all when --remap used with no value
+            else:
+                sync_service.clear_cache(remap)  # Clear specific algorithm
+        sync_service.sync_collection(collection, dry_run=dry_run, interactive=interactive)
+
+        click.echo("Spotify playlist sync complete.")
+    except (ValueError, ConnectionError, OSError) as e:
+        click.echo(f"Failed to authenticate with Spotify: {e}")
+
+
 @click.command()
 @click.version_option(version=__version__)
 @click.option("--dry-run", is_flag=True, help="Preview changes without making them")
@@ -178,60 +238,10 @@ def cli(
             temp_processor = MusicLibraryProcessor({})
             temp_processor.set_original_titles(collection)
 
-            # Set original titles by de-enhancing loaded titles (for Spotify matching)
-            processor_config = config.get("processor")
-            if processor_config:
-                processor = MusicLibraryProcessor(processor_config)
-
-                # Check if there are any tracks to process
-                if not collection.get_all_tracks():
-                    click.echo("No tracks found to process")
-                    return
-
-                process_tracks(collection, rekordbox, processor, dry_run=dry_run)
-            else:
-                # Even if processor is disabled, we still need to set original titles
-                default_processor = MusicLibraryProcessor({})
-                default_processor.set_original_titles(collection)
-
-                # Check if there are any tracks to process
-                if not collection.get_all_tracks():
-                    click.echo("No tracks found to process")
-                    return
-
-                click.echo("Skipping track processing (processor is disabled)")
-                click.echo("No changes needed")
-
-            # Sync Spotify - Authenticate with Spotify using OAuth
-            try:
-                spotify_config = config.get("spotify", {})
-                if not spotify_config.get("client_id") or not spotify_config.get("client_secret"):
-                    click.echo("Spotify credentials not configured")
-                    click.echo(
-                        f"Please add spotify client_id and client_secret to {get_config_path()}"
-                    )
-                    return
-
-                spotify = SpotifyLibrary(
-                    spotify_config["client_id"], spotify_config["client_secret"], config
-                )
-                click.echo(f"Authenticated with Spotify as user: {spotify.user_id}")
-                click.echo()
-
-                # Use PlaylistSyncService to sync the playlists
-                sync_service = PlaylistSyncService(rekordbox, spotify, config)
-
-                if remap is not None:
-                    if remap == "":
-                        sync_service.clear_cache()  # Clear all when --remap used with no value
-                    else:
-                        sync_service.clear_cache(remap)  # Clear specific algorithm
-                sync_service.sync_collection(collection, dry_run=dry_run, interactive=interactive)
-
-                click.echo("Spotify playlist sync complete.")
-            except (ValueError, ConnectionError, OSError) as e:
-                click.echo(f"Failed to authenticate with Spotify: {e}")
+            if not _process_collection(config, collection, rekordbox, dry_run):
                 return
+
+            _sync_spotify(config, rekordbox, collection, dry_run, interactive, remap)
 
         except RuntimeError:
             # Handle Rekordbox running error

@@ -161,7 +161,7 @@ class TestPlaylistSyncService:
         playlists = [parent1, parent2, parent3]
         result = service._get_all_playlists_recursive(playlists)
 
-        # Should include: child1 (has tracks), child2 (has tracks), parent1 (has tracks), parent3 (has tracks)
+        # Should include (all have tracks): child1, child2, parent1, parent3
         # Should exclude: child3 (empty), parent2 (empty)
         # Note: exclude_from_playlist_names removes terms from names, doesn't filter playlists
         assert len(result) == 4
@@ -506,7 +506,7 @@ class TestPlaylistSyncServiceErrorConditions:
 
 
 def test_sync_collection_playlist_deletion_scenarios(mock_rekordbox):
-    """Test playlist deletion scenarios: orphaned playlists, empty playlists, and preserved playlists."""
+    """Test playlist deletion scenarios: orphaned, empty, and preserved playlists."""
     service, sp_mock = create_service_with_config(mock_rekordbox)
 
     # Create a collection with one playlist

@@ -155,7 +155,7 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods
                     f"{rekordbox_playlist.full_name()} -> {spotify_name} "
                     f"(0/{total_tracks}) - delete"
                 )
-                if not (dry_run):
+                if not dry_run:
                     if not self.spotify.sp or not self.spotify.user_id:
                         raise RuntimeError("Spotify client not authenticated")
                     self.spotify.sp.current_user_unfollow_playlist(playlist_obj.id)
@@ -314,9 +314,7 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods
             raise RuntimeError("Spotify client not authenticated")
 
         # Create empty playlist
-        playlist = self.spotify.sp.current_user_playlist_create(
-            name=name, public=False
-        )
+        playlist = self.spotify.sp.current_user_playlist_create(name=name, public=False)
 
         playlist_id = playlist["id"]
 

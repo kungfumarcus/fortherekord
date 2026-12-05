@@ -199,7 +199,7 @@ class MappingCache:
             for track_id, entry in self.mappings.items()
             if (
                 (algorithm_version == "null" and entry.target_track_id is not None)
-                or (algorithm_version != "null" and entry.algorithm_version != algorithm_version)
+                or algorithm_version not in ("null", entry.algorithm_version)
             )
         }
 

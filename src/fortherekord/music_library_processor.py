@@ -7,7 +7,9 @@ based on configuration settings.
 
 import re
 from typing import Dict, List, Tuple, Optional
-from .models import Track
+from .models import Collection, Track
+
+_ARTIST_SEPARATORS = r",\s*|&\s*|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+"
 
 
 class MusicLibraryProcessor:
@@ -102,7 +104,8 @@ class MusicLibraryProcessor:
 
         if has_title_change and has_artist_change:
             print(
-                f"Updating title '{current_title}' to '{new_title}' and artists '{current_artists}' to '{new_artists}'"
+                f"Updating title '{current_title}' to '{new_title}' "
+                f"and artists '{current_artists}' to '{new_artists}'"
             )
         elif has_title_change:
             print(f"Updating title '{current_title}' to '{new_title}'")
@@ -147,7 +150,7 @@ class MusicLibraryProcessor:
 
         return enhanced_title
 
-    def set_original_titles(self, collection) -> None:
+    def set_original_titles(self, collection: Collection) -> None:
         """
         Set original_title and original_artists by de-enhancing the loaded titles.
         This should be called after loading from database but before processing.
@@ -163,6 +166,38 @@ class MusicLibraryProcessor:
             track.original_title = clean_title
             track.original_artists = clean_artists
 
+    @staticmethod
+    def _split_artists(artists: str) -> List[str]:
+        """Split an artist string on common separators: comma, &, feat, ft, featuring."""
+        parts = re.split(_ARTIST_SEPARATORS, artists)
+        return [a.strip() for a in parts if a.strip()]
+
+    @classmethod
+    def _suffix_matches_artists(
+        cls, suffix_part: str, artists: str, individual_artists: List[str]
+    ) -> bool:
+        """True when a " - suffix" on a title names the track's artist(s)."""
+        suffix_lower = suffix_part.lower()
+
+        # Suffix appears in any individual artist
+        if any(suffix_lower in artist.lower() for artist in individual_artists):
+            return True
+
+        # Suffix matches the full artist field (case-insensitive)
+        if artists and suffix_lower == artists.lower():
+            return True
+
+        # Suffix is multiple artists (e.g. "Artist1, Artist2") all of which are in the
+        # known artist list. The single-artist check above misses this.
+        if individual_artists:
+            suffix_parts = cls._split_artists(suffix_part)
+            if len(suffix_parts) > 1 and all(
+                any(sp.lower() in ia.lower() for ia in individual_artists) for sp in suffix_parts
+            ):
+                return True
+
+        return False
+
     def _clean_title(self, title: str, artists: str) -> str:
         """
         De-enhance a title by removing artist suffixes and key brackets.
@@ -172,113 +207,36 @@ class MusicLibraryProcessor:
             return title
 
         clean_title = title
-
-        # Split artist field into individual artists if provided
-        individual_artists = []
-        if artists:
-            # Split on common separators: comma, &, feat, ft, featuring
-            artists_split = re.split(
-                r",\s*|&\s*|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+", artists
-            )
-            individual_artists = [a.strip() for a in artists_split if a.strip()]
+        individual_artists = self._split_artists(artists) if artists else []
 
         # Keep removing patterns from the end - process " - Artist [Key]" and " - Artist" first
         while True:
-            changed = False
-
             # Pattern 1: Remove " - anything [Key]" at the end
-            end_with_key = r"^(.+) - (.+?) \[([A-G][#b]?/?[m]?)\]$"
-            match = re.match(end_with_key, clean_title)
+            match = re.match(r"^(.+) - (.+?) \[([A-G][#b]?/?[m]?)\]$", clean_title)
             if match:
-                suffix_part = match.group(2).strip()
-
                 if not individual_artists and not artists:
                     # Artist field is empty: strip only the [Key] suffix, keeping
                     # " - Artist" so process_track can extract the artist next run.
                     # Without this, accumulated [Key][Key]... builds up each run.
                     clean_title = f"{match.group(1)} - {match.group(2)}"
-                    changed = True
                     continue
 
-                # Check if the suffix appears in any individual artist
-                # OR matches the full artist field
-                should_remove = False
-
-                # Check individual artists
-                for artist in individual_artists:
-                    if suffix_part.lower() in artist.lower():
-                        should_remove = True
-                        break
-
-                # Check full artist field (case-insensitive)
-                if not should_remove and artists and suffix_part.lower() == artists.lower():
-                    should_remove = True
-
-                # Check if suffix is multiple artists (e.g. "Artist1, Artist2") all of
-                # which are in the known artist list — single-artist check above misses this
-                if not should_remove and individual_artists:
-                    suffix_parts = [
-                        a.strip()
-                        for a in re.split(
-                            r",\s*|&\s*|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+",
-                            suffix_part,
-                        )
-                        if a.strip()
-                    ]
-                    if len(suffix_parts) > 1 and all(
-                        any(sp.lower() in ia.lower() for ia in individual_artists)
-                        for sp in suffix_parts
-                    ):
-                        should_remove = True
-
-                if should_remove:
+                if self._suffix_matches_artists(
+                    match.group(2).strip(), artists, individual_artists
+                ):
                     clean_title = match.group(1)
-                    changed = True
                     continue
 
             # Pattern 2: Remove " - anything" if the suffix appears in ANY artist
-            end_pattern = r"^(.+) - (.+?)$"
-            match = re.match(end_pattern, clean_title)
-            if match:
-                suffix_part = match.group(2).strip()
-                # Check if the suffix appears in any individual artist
-                # OR matches the full artist field
-                should_remove = False
+            match = re.match(r"^(.+) - (.+?)$", clean_title)
+            if match and self._suffix_matches_artists(
+                match.group(2).strip(), artists, individual_artists
+            ):
+                clean_title = match.group(1)
+                continue
 
-                # Check individual artists
-                for artist in individual_artists:
-                    if suffix_part.lower() in artist.lower():
-                        should_remove = True
-                        break
-
-                # Check full artist field (case-insensitive)
-                if not should_remove and artists and suffix_part.lower() == artists.lower():
-                    should_remove = True
-
-                # Check if suffix is multiple artists all of which are known
-                if not should_remove and individual_artists:
-                    suffix_parts = [
-                        a.strip()
-                        for a in re.split(
-                            r",\s*|&\s*|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+",
-                            suffix_part,
-                        )
-                        if a.strip()
-                    ]
-                    if len(suffix_parts) > 1 and all(
-                        any(sp.lower() in ia.lower() for ia in individual_artists)
-                        for sp in suffix_parts
-                    ):
-                        should_remove = True
-
-                if should_remove:
-                    clean_title = match.group(1)
-                    changed = True
-                    continue
-
-            # No more changes, break
-            if not changed:
-                break
+            # No more changes
+            break
 
         return clean_title.strip()
 

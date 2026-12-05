@@ -5,7 +5,9 @@ Provides basic authentication and playlist operations.
 """
 
 import os
+import re
 import threading
+import time
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -17,6 +19,9 @@ import Levenshtein
 
 from .models import Track, Playlist
 from .config import get_config_path
+
+# Minimum similarity score for a Spotify result to count as a match
+MATCH_THRESHOLD = 0.5
 
 
 class SpotifyLibrary:
@@ -55,83 +60,19 @@ class SpotifyLibrary:
 
     def _authenticate(self) -> None:
         """Setup Spotify OAuth authentication with retry logic."""
-        import time
-
-        scope = (
-            "playlist-read-private playlist-modify-public playlist-modify-private user-library-read"
-        )
-
         max_retries = 3  # Original attempt + 2 retries
         last_exception = None
 
         for attempt in range(max_retries):
             try:
-                # Use the new CacheFileHandler approach to avoid deprecation warning
-                # Store cache in user config folder alongside config.yaml
-                cache_path = self.get_cache_path()
-                cache_handler = CacheFileHandler(cache_path=str(cache_path))
-
-                # WORKAROUND: SpotifyOAuth hangs with invalid credentials (GitHub issue #957)
-                # Use requests_timeout on the Spotify client to prevent indefinite hanging
-                # See: https://github.com/spotipy-dev/spotipy/issues/957
-                # See: https://github.com/spotipy-dev/spotipy/pull/1203/files
-                auth_manager = SpotifyOAuth(
-                    client_id=self.client_id,
-                    client_secret=self.client_secret,
-                    redirect_uri="http://127.0.0.1:8888/callback",
-                    scope=scope,
-                    cache_handler=cache_handler,
-                )
-
-                # Apply timeout to the Spotify client to handle authentication timeouts
-                self.sp = spotipy.Spotify(
-                    auth_manager=auth_manager,
-                    # 2 second timeout to prevent hanging with invalid credentials
-                    requests_timeout=2,
-                )
-
-                # Get user ID with manual timeout since spotipy timeout doesn't work reliably
-                # WORKAROUND: Manual timeout wrapper for current_user() call
-                # Get timeout from config, default to 2 seconds
-                timeout_seconds = self.config.get("spotify", {}).get("timeout", 2)
-
-                result: list[Any] = [None]
-                exception: list[Optional[Exception]] = [None]
-
-                def call_current_user() -> None:
-                    try:
-                        if self.sp:
-                            result[0] = self.sp.current_user()
-                    except Exception as e:  # pylint: disable=broad-exception-caught
-                        exception[0] = e
-
-                thread = threading.Thread(target=call_current_user)
-                thread.daemon = True
-                thread.start()
-                thread.join(timeout=timeout_seconds)
-
-                if thread.is_alive():
-                    raise ValueError(
-                        f"Spotify authentication timed out after {timeout_seconds} seconds - "
-                        "likely invalid credentials"
-                    )
-
-                # Check for exceptions during authentication
-                caught_exception = exception[0]
-                if caught_exception is not None:
-                    raise caught_exception from None
-
-                if result[0]:
-                    user_info = result[0]
-                    self.user_id = user_info["id"]
-                    return  # Success! Exit the retry loop
-                else:
-                    raise ValueError("Unknown error during Spotify authentication")
+                self._authenticate_once()
+                return  # Success! Exit the retry loop
 
             except ValueError:
                 # Don't retry for credential errors
                 raise
-            except Exception as e:
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                # Any other failure (network, timeout) is retried below
                 last_exception = e
 
                 # Handle authentication failures gracefully
@@ -162,8 +103,74 @@ class SpotifyLibrary:
         # If we get here, all retries failed
         if last_exception:
             raise last_exception
-        else:
-            raise ValueError("Spotify authentication failed after all retries")
+        raise ValueError("Spotify authentication failed after all retries")
+
+    def _authenticate_once(self) -> None:
+        """Make one authentication attempt, setting self.sp and self.user_id or raising."""
+        scope = (
+            "playlist-read-private playlist-modify-public playlist-modify-private user-library-read"
+        )
+
+        # Use the new CacheFileHandler approach to avoid deprecation warning
+        # Store cache in user config folder alongside config.yaml
+        cache_path = self.get_cache_path()
+        cache_handler = CacheFileHandler(cache_path=str(cache_path))
+
+        # WORKAROUND: SpotifyOAuth hangs with invalid credentials (GitHub issue #957)
+        # Use requests_timeout on the Spotify client to prevent indefinite hanging
+        # See: https://github.com/spotipy-dev/spotipy/issues/957
+        # See: https://github.com/spotipy-dev/spotipy/pull/1203/files
+        auth_manager = SpotifyOAuth(
+            client_id=self.client_id,
+            client_secret=self.client_secret,
+            redirect_uri="http://127.0.0.1:8888/callback",
+            scope=scope,
+            cache_handler=cache_handler,
+        )
+
+        # Apply timeout to the Spotify client to handle authentication timeouts
+        self.sp = spotipy.Spotify(
+            auth_manager=auth_manager,
+            # 2 second timeout to prevent hanging with invalid credentials
+            requests_timeout=2,
+        )
+
+        # Get user ID with manual timeout since spotipy timeout doesn't work reliably
+        # WORKAROUND: Manual timeout wrapper for current_user() call
+        # Get timeout from config, default to 2 seconds
+        timeout_seconds = self.config.get("spotify", {}).get("timeout", 2)
+
+        result: list[Any] = [None]
+        exception: list[Optional[Exception]] = [None]
+
+        def call_current_user(result: list[Any], exception: list[Optional[Exception]]) -> None:
+            try:
+                if self.sp:
+                    result[0] = self.sp.current_user()
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                exception[0] = e
+
+        thread = threading.Thread(target=call_current_user, args=(result, exception))
+        thread.daemon = True
+        thread.start()
+        thread.join(timeout=timeout_seconds)
+
+        if thread.is_alive():
+            raise ValueError(
+                f"Spotify authentication timed out after {timeout_seconds} seconds - "
+                "likely invalid credentials"
+            )
+
+        # Check for exceptions during authentication
+        caught_exception = exception[0]
+        if caught_exception is not None:
+            raise caught_exception from None
+
+        if result[0]:
+            user_info = result[0]
+            self.user_id = user_info["id"]
+            return
+        raise ValueError("Unknown error during Spotify authentication")
 
     def search_track(self, title: str, artists: str, interactive: bool = False) -> Optional[str]:
         """
@@ -189,45 +196,13 @@ class SpotifyLibrary:
         if not items:
             if interactive:
                 print(f"\nNo matches found for: {title} - {artists}")
-                return None
             return None
 
-        # Check which of the search results are liked (for bonus scoring)
-        track_ids = [track["id"] for track in items]
-        liked_status = {}
-        try:
-            liked_results = self.sp.current_user_saved_tracks_contains(track_ids)
-            liked_status = {track_ids[i]: liked_results[i] for i in range(len(track_ids))}
-        except Exception as e:
-            # If checking liked status fails, just continue without the bonus
-            print(f"Warning: Could not check liked status: {e}")
-            liked_status = {track_id: False for track_id in track_ids}
-
         # Try automatic matching first (even in interactive mode)
-        best_score = 0.0
-        best_id = None
-        threshold = 0.5  # 50% threshold
-
-        for track in items:
-            candidate_title = track["name"]
-            candidate_artists = ", ".join([a["name"] for a in track["artists"]])
-            track_id = track["id"]
-
-            # Use the helper method for consistency
-            title_sim, artist_sim, score = self._calculate_similarity(
-                title, artists, candidate_title, candidate_artists
-            )
-
-            # Apply liked track bonus (+0.1 if track is in user's liked tracks)
-            if liked_status.get(track_id, False):
-                score = min(1.0, score + 0.1)
-
-            if score > best_score:
-                best_score = score
-                best_id = track_id
+        best_score, best_id = self._best_auto_match(title, artists, items)
 
         # If we found a good automatic match, use it
-        if best_score >= threshold:
+        if best_score >= MATCH_THRESHOLD:
             if interactive:
                 # In interactive mode, show what we auto-selected
                 best_track = next(t for t in items if t["id"] == best_id)
@@ -240,143 +215,180 @@ class SpotifyLibrary:
 
         # No good automatic match found - try fallback searches with individual artists
         if not interactive:
-            import re
-
-            # Clean title for search (remove featuring artists that break Spotify search)
-            # Remove featuring artists in parentheses
-            clean_title = re.sub(r"\s*\([^)]*ft\.?[^)]*\)", "", title, flags=re.IGNORECASE)
-            clean_title = re.sub(r"\s*\([^)]*feat\.?[^)]*\)", "", clean_title, flags=re.IGNORECASE)
-            # Remove featuring artists not in parentheses (e.g., "Title feat. Artist")
-            # Stop matching at parentheses to preserve remix info like "(Fred Remix)"
-            clean_title = re.sub(
-                r"\s+ft\.?\s+[^(]*?(?=\s*\(|$)", "", clean_title, flags=re.IGNORECASE
-            )
-            clean_title = re.sub(
-                r"\s+feat\.?\s+[^(]*?(?=\s*\(|$)", "", clean_title, flags=re.IGNORECASE
-            )
-            clean_title = clean_title.strip()
-
-            # Clean artist names (only remove periods)
-            clean_artists = artists.replace(".", "")
-
-            # Split artists by comma to keep artist names intact
-            artist_list = [artist.strip() for artist in clean_artists.split(",") if artist.strip()]
-
-            all_fallback_candidates = []
-
-            print(f"  Unmatched: {title} - {artists}")
-
-            # Fallback 1: Try with cleaned title and all artists
-            # (only if title was actually cleaned)
-            if clean_title != title:
-                fallback_query = f"{clean_title} {clean_artists}"
-                print(f"🔄 Trying fallback search (clean title): '{fallback_query}'")
-
-                fallback_results = self.sp.search(q=fallback_query, type="track", limit=5)
-                fallback_items = fallback_results["tracks"]["items"]
-
-                for track in fallback_items:
-                    candidate_title = track["name"]
-                    candidate_artists = ", ".join([a["name"] for a in track["artists"]])
-
-                    title_sim, artist_sim, score = self._calculate_similarity(
-                        title, artists, candidate_title, candidate_artists
-                    )
-
-                    all_fallback_candidates.append(
-                        {"track": track, "score": score, "query": fallback_query}
-                    )
-
-            # Fallback 2: Try searching with each complete artist name (only if multiple artists)
-            if len(artist_list) > 1:
-                for individual_artist in artist_list:
-                    fallback_query = f"{clean_title} {individual_artist}"
-                    print(f"🔄 Trying fallback search: '{fallback_query}'")
-
-                    fallback_results = self.sp.search(q=fallback_query, type="track", limit=5)
-                    fallback_items = fallback_results["tracks"]["items"]
-
-                    # Add all results to candidates list with their scores
-                    for track in fallback_items:
-                        candidate_title = track["name"]
-                        candidate_artists = ", ".join([a["name"] for a in track["artists"]])
-
-                        title_sim, artist_sim, score = self._calculate_similarity(
-                            title, artists, candidate_title, candidate_artists
-                        )
-
-                        all_fallback_candidates.append(
-                            {"track": track, "score": score, "query": fallback_query}
-                        )
-
-            # Find the best match across ALL fallback searches
-            if all_fallback_candidates:
-                best_candidate = max(all_fallback_candidates, key=lambda x: x["score"])
-
-                if best_candidate["score"] >= threshold:
-                    track = best_candidate["track"]
-                    spotify_title = track["name"]
-                    spotify_artists = ", ".join([a["name"] for a in track["artists"]])
-                    print(
-                        f"    Best fallback match: {spotify_title} - {spotify_artists} "
-                        f"(score: {best_candidate['score']:.2f}) "
-                        f"from query '{best_candidate['query']}'"
-                    )
-                    return track["id"]
-
-            print(f"    All fallback searches failed for: {title} - {artists}")
-
-            # # TEMP DEBUG CODE: Show search details and allow alternative searches
-            # print(f"\n🔍 No match found for: {title} - {artists}")
-            # print(f"Search query: '{query}'")
-            # print(f"Results returned ({len(items)}):")
-            # for i, track in enumerate(items, 1):
-            #     spotify_title = track["name"]
-            #     spotify_artists = ", ".join([a["name"] for a in track["artists"]])
-            #     print(f"  {i}. {spotify_title} - {spotify_artists}")
-
-            # # Allow alternative searches
-            # while True:
-            #     alt_query = input("\nEnter alternative search (or just Enter to skip): ").strip()
-            #     if not alt_query:
-            #         print("⏭️  Skipping track")
-            #         return None
-
-            #     print(f"Searching for: '{alt_query}'")
-            #     alt_results = self.sp.search(q=alt_query, type="track", limit=5)
-            #     alt_items = alt_results["tracks"]["items"]
-
-            #     if not alt_items:
-            #         print("No results found for alternative search")
-            #         continue
-
-            #     print(f"Alternative results ({len(alt_items)}):")
-            #     for i, track in enumerate(alt_items, 1):
-            #         spotify_title = track["name"]
-            #         spotify_artists = ", ".join([a["name"] for a in track["artists"]])
-            #         print(f"  {i}. {spotify_title} - {spotify_artists}")
-
-            return None
+            return self._fallback_search(title, artists)
 
         # Interactive mode: show options and let user choose
         return self._interactive_track_selection(title, artists, items[:5])
+
+    def _get_liked_status(self, track_ids: List[str]) -> dict[str, bool]:
+        """Return which of the given tracks are in the user's liked tracks."""
+        if not self.sp:
+            raise RuntimeError("Spotify client not authenticated")
+        try:
+            liked_results = self.sp.current_user_saved_tracks_contains(track_ids)
+            return {track_ids[i]: liked_results[i] for i in range(len(track_ids))}
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            # If checking liked status fails, just continue without the bonus
+            print(f"Warning: Could not check liked status: {e}")
+            return {track_id: False for track_id in track_ids}
+
+    def _best_auto_match(
+        self, title: str, artists: str, items: List[dict]
+    ) -> tuple[float, Optional[str]]:
+        """Score the search results, with a bonus for liked tracks. Returns (score, id)."""
+        # Check which of the search results are liked (for bonus scoring)
+        liked_status = self._get_liked_status([track["id"] for track in items])
+
+        best_score = 0.0
+        best_id = None
+        for track in items:
+            candidate_artists = ", ".join([a["name"] for a in track["artists"]])
+            _, _, score = self._calculate_similarity(
+                title, artists, track["name"], candidate_artists
+            )
+
+            # Apply liked track bonus (+0.1 if track is in user's liked tracks)
+            if liked_status.get(track["id"], False):
+                score = min(1.0, score + 0.1)
+
+            if score > best_score:
+                best_score = score
+                best_id = track["id"]
+        return best_score, best_id
+
+    @staticmethod
+    def _clean_title_for_search(title: str) -> str:
+        """Remove featuring artists from a title, which break Spotify search."""
+        # Remove featuring artists in parentheses
+        clean_title = re.sub(r"\s*\([^)]*ft\.?[^)]*\)", "", title, flags=re.IGNORECASE)
+        clean_title = re.sub(r"\s*\([^)]*feat\.?[^)]*\)", "", clean_title, flags=re.IGNORECASE)
+        # Remove featuring artists not in parentheses (e.g., "Title feat. Artist")
+        # Stop matching at parentheses to preserve remix info like "(Fred Remix)"
+        clean_title = re.sub(r"\s+ft\.?\s+[^(]*?(?=\s*\(|$)", "", clean_title, flags=re.IGNORECASE)
+        clean_title = re.sub(
+            r"\s+feat\.?\s+[^(]*?(?=\s*\(|$)", "", clean_title, flags=re.IGNORECASE
+        )
+        return clean_title.strip()
+
+    def _score_fallback_query(self, title: str, artists: str, fallback_query: str) -> List[dict]:
+        """Run one fallback search and score every result against the original track."""
+        if not self.sp:
+            raise RuntimeError("Spotify client not authenticated")
+        fallback_results = self.sp.search(q=fallback_query, type="track", limit=5)
+        candidates = []
+        for track in fallback_results["tracks"]["items"]:
+            candidate_artists = ", ".join([a["name"] for a in track["artists"]])
+            _, _, score = self._calculate_similarity(
+                title, artists, track["name"], candidate_artists
+            )
+            candidates.append({"track": track, "score": score, "query": fallback_query})
+        return candidates
+
+    def _fallback_search(self, title: str, artists: str) -> Optional[str]:
+        """Retry the search with a cleaned title and individual artists."""
+        clean_title = self._clean_title_for_search(title)
+
+        # Clean artist names (only remove periods)
+        clean_artists = artists.replace(".", "")
+
+        # Split artists by comma to keep artist names intact
+        artist_list = [artist.strip() for artist in clean_artists.split(",") if artist.strip()]
+
+        all_fallback_candidates = []
+
+        print(f"  Unmatched: {title} - {artists}")
+
+        # Fallback 1: Try with cleaned title and all artists
+        # (only if title was actually cleaned)
+        if clean_title != title:
+            fallback_query = f"{clean_title} {clean_artists}"
+            print(f"🔄 Trying fallback search (clean title): '{fallback_query}'")
+            all_fallback_candidates += self._score_fallback_query(title, artists, fallback_query)
+
+        # Fallback 2: Try searching with each complete artist name (only if multiple artists)
+        if len(artist_list) > 1:
+            for individual_artist in artist_list:
+                fallback_query = f"{clean_title} {individual_artist}"
+                print(f"🔄 Trying fallback search: '{fallback_query}'")
+                all_fallback_candidates += self._score_fallback_query(
+                    title, artists, fallback_query
+                )
+
+        # Find the best match across ALL fallback searches
+        if all_fallback_candidates:
+            best_candidate = max(all_fallback_candidates, key=lambda x: x["score"])
+
+            if best_candidate["score"] >= MATCH_THRESHOLD:
+                track = best_candidate["track"]
+                spotify_title = track["name"]
+                spotify_artists = ", ".join([a["name"] for a in track["artists"]])
+                print(
+                    f"    Best fallback match: {spotify_title} - {spotify_artists} "
+                    f"(score: {best_candidate['score']:.2f}) "
+                    f"from query '{best_candidate['query']}'"
+                )
+                return str(track["id"])
+
+        print(f"    All fallback searches failed for: {title} - {artists}")
+
+        # # TEMP DEBUG CODE: Show search details and allow alternative searches
+        # print(f"\n🔍 No match found for: {title} - {artists}")
+        # print(f"Search query: '{query}'")
+        # print(f"Results returned ({len(items)}):")
+        # for i, track in enumerate(items, 1):
+        #     spotify_title = track["name"]
+        #     spotify_artists = ", ".join([a["name"] for a in track["artists"]])
+        #     print(f"  {i}. {spotify_title} - {spotify_artists}")
+
+        # # Allow alternative searches
+        # while True:
+        #     alt_query = input("\nEnter alternative search (or just Enter to skip): ").strip()
+        #     if not alt_query:
+        #         print("⏭️  Skipping track")
+        #         return None
+
+        #     print(f"Searching for: '{alt_query}'")
+        #     alt_results = self.sp.search(q=alt_query, type="track", limit=5)
+        #     alt_items = alt_results["tracks"]["items"]
+
+        #     if not alt_items:
+        #         print("No results found for alternative search")
+        #         continue
+
+        #     print(f"Alternative results ({len(alt_items)}):")
+        #     for i, track in enumerate(alt_items, 1):
+        #         spotify_title = track["name"]
+        #         spotify_artists = ", ".join([a["name"] for a in track["artists"]])
+        #         print(f"  {i}. {spotify_title} - {spotify_artists}")
+
+        return None
+
+    @staticmethod
+    def _artist_match_bonus(norm_artists: str, candidate_artists_norm: str) -> float:
+        """0.2 when ANY source artist appears in the candidate artists (or vice versa)."""
+        if not norm_artists or not candidate_artists_norm:
+            return 0.0
+
+        # Split both artist strings on common separators
+        source_artists_list = norm_artists.replace(",", " ").replace("&", " ").split()
+        candidate_artists_list = candidate_artists_norm.replace(",", " ").replace("&", " ").split()
+
+        for source_artist in source_artists_list:
+            for candidate_artist in candidate_artists_list:
+                if source_artist in candidate_artist or candidate_artist in source_artist:
+                    return 0.2  # 20% bonus for direct artist match
+        return 0.0
 
     def _calculate_similarity(
         self, source_title: str, source_artists: str, candidate_title: str, candidate_artists: str
     ) -> tuple[float, float, float]:
         """Calculate similarity by comparing full tracks, with artist match bonus."""
-
-        def norm(s):
-            return s.lower().strip()
-
-        norm_title = norm(source_title)
-        norm_artists = norm(source_artists)
-        candidate_title_norm = norm(candidate_title)
-        candidate_artists_norm = norm(candidate_artists)
+        norm_artists = source_artists.lower().strip()
+        candidate_artists_norm = candidate_artists.lower().strip()
 
         # Primary method: Full track comparison (title + artists combined)
-        source_full = f"{norm_title} - {norm_artists}".strip(" -")
-        candidate_full = f"{candidate_title_norm} - {candidate_artists_norm}".strip(" -")
+        source_full = f"{source_title.lower().strip()} - {norm_artists}".strip(" -")
+        candidate_full = f"{candidate_title.lower().strip()} - {candidate_artists_norm}".strip(" -")
 
         if len(source_full) > 0 and len(candidate_full) > 0:
             full_track_sim = 1.0 - Levenshtein.distance(source_full, candidate_full) / max(
@@ -385,30 +397,7 @@ class SpotifyLibrary:
         else:
             full_track_sim = 0.0
 
-        # Artist match bonus - check if ANY source artist appears in candidate artists
-        artist_match_bonus = 0.0
-        if len(norm_artists) > 0 and len(candidate_artists_norm) > 0:
-            # Split source artists on common separators
-            source_artists_list = [
-                a.strip()
-                for a in norm_artists.replace(",", " ").replace("&", " ").split()
-                if a.strip()
-            ]
-            # Split candidate artists on common separators
-            candidate_artists_list = [
-                a.strip()
-                for a in candidate_artists_norm.replace(",", " ").replace("&", " ").split()
-                if a.strip()
-            ]
-
-            # Check if any source artist appears in any candidate artist (or vice versa)
-            for source_artist in source_artists_list:
-                for candidate_artist in candidate_artists_list:
-                    if source_artist in candidate_artist or candidate_artist in source_artist:
-                        artist_match_bonus = 0.2  # 20% bonus for direct artist match
-                        break
-                if artist_match_bonus > 0:
-                    break
+        artist_match_bonus = self._artist_match_bonus(norm_artists, candidate_artists_norm)
 
         # Final score: full track similarity + artist bonus (max 1.0)
         combined_score = min(1.0, full_track_sim + artist_match_bonus)
