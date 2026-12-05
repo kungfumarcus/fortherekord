@@ -51,26 +51,35 @@ class MusicLibrary(IMusicLibrary, ABC):
         filtered_playlists = self._filter_playlists(raw_collection.playlists)
         return Collection.from_playlists(filtered_playlists)
 
-    def _filter_playlists(self, playlists: List[Playlist]) -> List[Playlist]:
-        """Recursively filter playlists based on ignore and include lists from config."""
-        # Get filter lists from appropriate config section
+    def _filter_playlists(
+        self, playlists: List[Playlist], included: bool = False
+    ) -> List[Playlist]:
+        """
+        Recursively filter playlists based on ignore and include lists from config.
+
+        With an include list, a listed playlist is kept wherever it sits, and a listed
+        folder keeps everything inside it. Folders above a listed playlist are kept only
+        as its containers. Ignored playlists are always dropped, with everything inside.
+        """
         rekordbox_config = self.config.get("rekordbox", {})
         ignore_list = rekordbox_config.get("ignore_playlists", [])
         include_list = rekordbox_config.get("include_playlists", [])
 
         filtered = []
         for playlist in playlists:
-            # Skip if playlist is in ignore list
             if ignore_list and playlist.name in ignore_list:
                 continue
 
-            # If include list is specified, only keep playlists in the include list
-            if include_list and playlist.name not in include_list:
-                continue
-
-            # Keep playlist but filter its children recursively
+            is_included = included or not include_list or playlist.name in include_list
             if playlist.children:
-                playlist.children = self._filter_playlists(playlist.children)
+                playlist.children = self._filter_playlists(playlist.children, is_included)
+
+            # Not listed itself, but a container of something listed: keep it, without
+            # its own tracks
+            if not is_included:
+                if not playlist.children:
+                    continue
+                playlist.tracks = []
             filtered.append(playlist)
         return filtered
 

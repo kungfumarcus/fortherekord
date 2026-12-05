@@ -28,6 +28,9 @@ rekordbox:
     - "intensity" 
     - "no rating"
     - "spacer"
+  include_playlists:                          # OPTIONAL: Only process these playlists. A listed
+    - "Techno"                                #   playlist is processed wherever it sits; a listed
+                                              #   folder brings everything inside it
 
 # Music Library Processor Configuration (OPTIONAL)
 processor:

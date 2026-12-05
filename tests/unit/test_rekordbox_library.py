@@ -437,12 +437,14 @@ class TestRekordboxLibraryDatabaseWriting:
     """Test database writing functionality."""
 
     def test_update_track_metadata_success(self):
-        """Test successful track metadata update."""
+        """Test successful track metadata update: the track is relinked to the new artist."""
         mock_db = Mock()
         mock_content = Mock()
         mock_artist = Mock()
+        mock_artist.Name = "Old Artist"
         mock_content.Artist = mock_artist
         mock_db.get_content.return_value = mock_content
+        mock_db.get_artist.return_value.one_or_none.return_value = Mock(ID="artist_2")
 
         library = RekordboxLibrary({"rekordbox": {"library_path": "/test/db.edb"}})
         library._db = mock_db
@@ -451,7 +453,8 @@ class TestRekordboxLibraryDatabaseWriting:
 
         assert result is True
         assert mock_content.Title == "New Title"
-        assert mock_artist.Name == "New Artist"
+        assert mock_artist.Name == "Old Artist"
+        assert mock_content.ArtistID == "artist_2"
         mock_db.get_content.assert_called_once_with(ID="123")
 
     def test_update_track_metadata_track_not_found(self):

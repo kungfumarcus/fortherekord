@@ -273,8 +273,14 @@ class RekordboxLibrary(MusicLibrary):
 
         # Update the fields
         content.Title = title
-        if content.Artist:
-            content.Artist.Name = artists
+        current_artist = content.Artist.Name if content.Artist else ""
+        if artists and artists != current_artist:
+            # Point only this track at an artist record with the new name. Renaming the
+            # linked record would rename the artist on every track that shares it.
+            artist = db.get_artist(Name=artists).one_or_none()
+            if artist is None:
+                artist = db.add_artist(name=artists)
+            content.ArtistID = artist.ID
 
         return True
 

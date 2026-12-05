@@ -87,6 +87,25 @@ class TestMappingCacheRejections:
         assert sorted(cache.find_tracks_matched_to("sp1")) == ["rb1", "rb2"]
         assert cache.find_tracks_matched_to("sp_none") == []
 
+    def test_remap_leaves_unmatched_tracks_alone(self, cache):
+        cache.reject_mapping("rb1", "sp_bad")
+        cache.set_mapping("rb2", "sp2")
+        cache.set_mapping("rb3", None)
+
+        cache.clear_all_mappings()
+        cache.clear_mappings_by_algorithm("null")
+
+        assert cache.get_mapping("rb1").algorithm_version == MappingCache.UNMATCHED
+        assert not cache.should_remap("rb1")
+
+    def test_liking_again_does_not_replace_a_newer_match(self, cache):
+        cache.reject_mapping("rb1", "sp_old")
+        cache.set_mapping("rb1", "sp_newer")
+
+        assert cache.restore_rejected("sp_old") == []
+        assert cache.get_mapping("rb1").target_track_id == "sp_newer"
+        assert cache.get_rejected("rb1") == []
+
     def test_clear_all_keeps_rejections(self, cache):
         cache.reject_mapping("rb1", "sp_bad")
         cache.set_mapping("rb1", "sp_good")
@@ -262,7 +281,7 @@ class TestSpotifyAccount:
 
 
 class TestRejectUnliked:
-    """An unliked match is rejected so the track is searched again."""
+    """An unliked match is rejected and the track is left unmatched."""
 
     def test_unliked_match_is_rejected(self, cache):
         account, spotify = make_account()
@@ -324,6 +343,102 @@ class TestRejectUnliked:
 
         assert cache.get_rejected("rb1") == []
         assert cache.get_mapping("rb1").target_track_id == "sp_new"
+
+    def test_liking_a_rejected_track_again_restores_the_match(self, cache):
+        account, spotify = make_account()
+        cache.set_mapping("rb1", "sp_track")
+        cache.reject_mapping("rb1", "sp_track")
+        liked(spotify, "sp_track")
+
+        with silence_click_echo():
+            MatchReviewer(account, cache).reject_unliked([rb_track("rb1")])
+
+        assert cache.get_mapping("rb1").target_track_id == "sp_track"
+        assert cache.get_mapping("rb1").algorithm_version == "manual"
+        assert cache.get_rejected("rb1") == []
+
+    def test_liking_again_in_dry_run_changes_nothing(self, cache):
+        account, spotify = make_account()
+        cache.reject_mapping("rb1", "sp_track")
+        liked(spotify, "sp_track")
+
+        with silence_click_echo():
+            MatchReviewer(account, cache).reject_unliked([rb_track("rb1")], dry_run=True)
+
+        assert cache.get_mapping("rb1").target_track_id is None
+        assert cache.get_rejected("rb1") == ["sp_track"]
+
+
+def with_review_playlist(spotify, *track_ids):
+    """Give the account an existing review playlist holding these tracks."""
+    spotify.get_playlists.return_value = [
+        Playlist(id="review_id", name="fortherekord review", tracks=[])
+    ]
+    spotify.get_playlist_tracks.return_value = [create_track(t) for t in track_ids]
+
+
+class TestRemoveUnlikedFromReview:
+    """Unliking a track in the review playlist removes it from that playlist."""
+
+    def test_removes_only_unliked_tracks(self, cache):
+        account, spotify = make_account()
+        with_review_playlist(spotify, "sp_ok", "sp_bad", "sp_bad")
+        liked(spotify, "sp_ok")
+
+        with silence_click_echo():
+            MatchReviewer(account, cache).remove_unliked_from_review()
+
+        spotify.get_liked_status.assert_called_once_with(["sp_ok", "sp_bad"])
+        spotify.sp.playlist_remove_all_occurrences_of_items.assert_called_once_with(
+            "review_id", ["sp_bad"]
+        )
+
+    def test_all_liked_removes_nothing(self, cache):
+        account, spotify = make_account()
+        with_review_playlist(spotify, "sp1", "sp2")
+        liked(spotify, "sp1", "sp2")
+
+        MatchReviewer(account, cache).remove_unliked_from_review()
+
+        spotify.sp.playlist_remove_all_occurrences_of_items.assert_not_called()
+
+    def test_no_review_playlist_does_nothing(self, cache):
+        account, spotify = make_account()
+
+        MatchReviewer(account, cache).remove_unliked_from_review()
+
+        spotify.get_liked_status.assert_not_called()
+        spotify.sp.playlist_remove_all_occurrences_of_items.assert_not_called()
+
+    def test_dry_run_removes_nothing(self, cache):
+        account, spotify = make_account()
+        with_review_playlist(spotify, "sp_bad")
+
+        with silence_click_echo():
+            MatchReviewer(account, cache).remove_unliked_from_review(dry_run=True)
+
+        spotify.sp.playlist_remove_all_occurrences_of_items.assert_not_called()
+
+    def test_too_many_unliked_removes_nothing(self, cache):
+        account, spotify = make_account()
+        with_review_playlist(spotify, "sp1", "sp2", "sp3")
+
+        with patch("fortherekord.match_review.click.echo") as echo:
+            MatchReviewer(account, cache, max_unlikes_per_sync=2).remove_unliked_from_review()
+
+        assert "WARNING" in echo.call_args_list[0].args[0]
+        spotify.sp.playlist_remove_all_occurrences_of_items.assert_not_called()
+
+    def test_removal_batches_by_100(self, cache):
+        account, spotify = make_account()
+        ids = [f"sp{i}" for i in range(150)]
+        with_review_playlist(spotify, *ids)
+
+        with silence_click_echo():
+            MatchReviewer(account, cache, max_unlikes_per_sync=200).remove_unliked_from_review()
+
+        calls = spotify.sp.playlist_remove_all_occurrences_of_items.call_args_list
+        assert [c.args for c in calls] == [("review_id", ids[:100]), ("review_id", ids[100:])]
 
 
 class TestLikeNewMatches:
@@ -525,6 +640,8 @@ class TestSyncWiring:
         spotify.sp = Mock()
         spotify.user_id = "test_user"
         spotify.get_playlists.return_value = []
+        spotify.get_playlist_tracks.return_value = []
+        spotify.get_liked_status.side_effect = lambda ids: {i: False for i in ids}
         spotify.sp.current_user_playlist_create.return_value = {"id": "new_playlist"}
         config = {"spotify": {"playlist_prefix": "rb ", **(config_extra or {})}}
         with patch("fortherekord.playlist_sync.MappingCache", return_value=cache):
@@ -544,6 +661,34 @@ class TestSyncWiring:
         assert cache.get_mapping("rb1").target_track_id is None
         assert cache.get_rejected("rb1") == ["sp_wrong"]
         spotify.sp.current_user_saved_tracks_add.assert_not_called()
+
+    def test_unliked_review_track_is_removed_from_review(self, cache):
+        service, spotify = self.make_service(cache)
+        with_review_playlist(spotify, "sp_bad")
+
+        with silence_click_echo(), patch("builtins.print"):
+            service.sync_collection(create_collection())
+
+        spotify.sp.playlist_remove_all_occurrences_of_items.assert_called_once_with(
+            "review_id", ["sp_bad"]
+        )
+
+    def test_remap_unmatched_searches_again_skipping_rejected(self, cache):
+        service, spotify = self.make_service(cache)
+        cache.set_mapping("rb1", "sp_wrong")
+        cache.reject_mapping("rb1", "sp_wrong")
+        liked(spotify)
+        spotify.search_track.return_value = "sp_right"
+        collection = create_collection(playlists=[create_playlist(tracks=[rb_track("rb1")])])
+
+        assert cache.clear_mappings_by_algorithm("unmatched") == 1
+        with silence_click_echo(), patch("builtins.print"):
+            service.sync_collection(collection)
+
+        spotify.search_track.assert_called_once_with(
+            "Song", "Artist", False, exclude_ids=["sp_wrong"]
+        )
+        assert cache.get_mapping("rb1").target_track_id == "sp_right"
 
     def test_review_playlist_is_never_orphan_deleted(self, cache):
         service, spotify = self.make_service(cache)

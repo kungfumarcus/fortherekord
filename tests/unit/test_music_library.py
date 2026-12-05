@@ -73,11 +73,12 @@ class TestMusicLibrary:
 
         collection = self.library.get_filtered_collection()
 
-        # Should only keep "Keep This" (and its "Child Playlist" child)
-        assert len(collection.playlists) == 1
-        assert collection.playlists[0].name == "Keep This"
-        assert len(collection.playlists[0].children) == 1
-        assert collection.playlists[0].children[0].name == "Child Playlist"
+        # Keeps "Keep This" (and its "Child Playlist" child). "Ignore This" isn't listed
+        # but holds a listed "Child Playlist", so it stays as that playlist's folder.
+        assert [p.name for p in collection.playlists] == ["Keep This", "Ignore This"]
+        assert [c.name for c in collection.playlists[0].children] == ["Child Playlist"]
+        assert [c.name for c in collection.playlists[1].children] == ["Child Playlist"]
+        assert "Also Keep" not in [p.name for p in collection.playlists]
 
     def test_get_collection_no_filtering(self):
         """Test get_filtered_collection with no ignore list."""

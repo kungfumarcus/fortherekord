@@ -623,7 +623,9 @@ class TestCacheClearance:
         with silence_click_echo():
             service.clear_cache("fuzzy")
 
-        service.mapping_cache.clear_mappings_by_algorithm.assert_called_once_with("fuzzy")
+        service.mapping_cache.clear_mappings_by_algorithm.assert_called_once_with(
+            "fuzzy", save=True
+        )
 
 
 class TestInteractiveMode:

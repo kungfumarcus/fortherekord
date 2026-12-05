@@ -76,19 +76,24 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods,too-many-in
         # Spotify track ID -> True if picked by the user, for matches made this sync
         self.new_matches: Dict[str, bool] = {}
 
-    def clear_cache(self, algorithm: Optional[str] = None) -> None:
-        """Clear the mapping cache."""
+    def clear_cache(self, algorithm: Optional[str] = None, dry_run: bool = False) -> None:
+        """
+        Clear the mapping cache. In a dry run the mappings are only cleared in memory, so
+        the preview searches those tracks again, but nothing is saved.
+        """
+        save = not dry_run
+        prefix = "Would clear" if dry_run else "Cleared"
         if not algorithm:
             # No algorithm specified - clear all mappings
-            cleared_count = self.mapping_cache.clear_all_mappings()
-            click.echo(f"Cleared all {cleared_count} track mappings from cache")
+            cleared_count = self.mapping_cache.clear_all_mappings(save=save)
+            click.echo(f"{prefix} all {cleared_count} track mappings from cache")
         else:
             # Specific algorithm specified - clear only those mappings
-            cleared_count = self.mapping_cache.clear_mappings_by_algorithm(algorithm)
+            cleared_count = self.mapping_cache.clear_mappings_by_algorithm(algorithm, save=save)
             if algorithm == "null":
-                click.echo(f"Cleared {cleared_count} null/failed track mappings from cache")
+                click.echo(f"{prefix} {cleared_count} null/failed track mappings from cache")
             else:
-                click.echo(f"Cleared {cleared_count} '{algorithm}' algorithm mappings from cache")
+                click.echo(f"{prefix} {cleared_count} '{algorithm}' algorithm mappings from cache")
 
     def sync_collection(
         self, collection: Collection, dry_run: bool = False, interactive: bool = False
@@ -106,11 +111,15 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods,too-many-in
             click.echo()
 
         # Process all playlists recursively (including children)
-        all_playlists = self._get_all_playlists_recursive(collection.playlists)
+        all_playlists = self._skip_clashing_names(
+            self._get_all_playlists_recursive(collection.playlists)
+        )
         synced_tracks = list({t.id: t for p in all_playlists for t in p.tracks}.values())
 
-        # Matches the user unliked are rejected, so they're searched again below
+        # Matches the user unliked are rejected and left unmatched, and unliked tracks
+        # leave the review playlist (unliking is how a track there gets reviewed)
         self.reviewer.reject_unliked(synced_tracks, dry_run)
+        self.reviewer.remove_unliked_from_review(dry_run)
         self.new_matches = {}
 
         # The review playlist must never be treated as one of ours, even with a matching prefix
@@ -135,7 +144,11 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods,too-many-in
 
         # Clean up orphaned Spotify playlists
         # (that have our prefix but no longer exist in Rekordbox)
-        self._cleanup_orphaned_playlists(all_playlists, spotify_playlists, dry_run)
+        # Every Rekordbox playlist still there protects its Spotify playlist, including
+        # empty ones: a smart playlist pyrekordbox can't read comes back empty
+        self._cleanup_orphaned_playlists(
+            self._all_playlists_including_empty(collection.playlists), spotify_playlists, dry_run
+        )
 
         # Like the new matches (adding FTR's own picks to the review playlist)
         self.reviewer.like_new_matches(self.new_matches, dry_run)
@@ -208,28 +221,30 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods,too-many-in
 
         if spotify_name in spotify_playlist_map:
             # Update existing playlist
-            _tracks_added, _tracks_removed = self._update_spotify_playlist(
+            tracks_added, tracks_removed = self._update_spotify_playlist(
                 spotify_playlist_map[spotify_name], matched_tracks, dry_run
             )
         else:
             # Create new playlist with prefix
-            _tracks_added, _tracks_removed = self._create_spotify_playlist(
+            tracks_added, tracks_removed = self._create_spotify_playlist(
                 spotify_name, matched_tracks, dry_run
             )
+        # A dry run shows the playlist edits it would make
+        edits = f" would add +{tracks_added}, remove -{tracks_removed}" if dry_run else ""
 
         if had_match_print:
             # Header was already terminated by the first Matched print; summary on new line
             click.echo(
                 f"  ({progress.current}/{progress.total}) "
                 f"{rekordbox_playlist.full_name()} -> {spotify_name} "
-                f"({len(matched_tracks)}/{total_tracks})"
+                f"({len(matched_tracks)}/{total_tracks}){edits}"
             )
         else:
             # All cache hits — overwrite the header in-place with the final count
             click.echo(
                 f"\r> ({progress.current}/{progress.total}) "
                 f"{rekordbox_playlist.full_name()} -> {spotify_name} "
-                f"({len(matched_tracks)}/{total_tracks})"
+                f"({len(matched_tracks)}/{total_tracks}){edits}"
             )
 
     def _find_spotify_matches(
@@ -274,43 +289,52 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods,too-many-in
         # Second pass: search for tracks not in cache
         if tracks_to_search:
             for track in tracks_to_search:
-                # Try matching (automatic first, then interactive if enabled and no match found)
-                while True:
-                    spotify_id = self.spotify.search_track(
-                        track.original_title,
-                        track.original_artists,
-                        interactive,
-                        exclude_ids=self.mapping_cache.get_rejected(track.id),
-                    )
+                spotify_id = self._search_and_cache(track, dry_run, interactive)
+                if spotify_id:
+                    if not had_match_print:
+                        print()  # terminate the nl=False header line
+                        had_match_print = True
+                    print(f"  Matched: {track.original_title} - {track.original_artists}")
+                    spotify_track_ids.append(spotify_id)
 
-                    # Handle special commands from interactive mode
-                    if spotify_id == "__SAVE_CACHE__":
-                        self.mapping_cache.save_cache()
-                        print("Cache saved!")
-                        # Continue the loop to show the selection again for this track
-                        continue
-
-                    # Normal result (ID or None), cache it and add to results
-                    self._cache_track_result(track, spotify_id, interactive, dry_run)
-                    if spotify_id:
-                        self.new_matches[spotify_id] = interactive
-                        if not had_match_print:
-                            print()  # terminate the nl=False header line
-                            had_match_print = True
-                        print(f"  Matched: {track.original_title} - {track.original_artists}")
-                        spotify_track_ids.append(spotify_id)
-                    break
-
-            # Save all new mappings at once
-            self.mapping_cache.save_cache()
+            # Save all new mappings at once. A dry run saves nothing: a stored match
+            # that was never liked would be read as rejected by the next real run.
+            if not dry_run:
+                self.mapping_cache.save_cache()
 
         return spotify_track_ids, had_match_print
+
+    def _search_and_cache(self, track: Track, dry_run: bool, interactive: bool) -> Optional[str]:
+        """Search Spotify for one track, cache the result and record a new match."""
+        while True:
+            spotify_id = self.spotify.search_track(
+                track.original_title,
+                track.original_artists,
+                interactive,
+                exclude_ids=self.mapping_cache.get_rejected(track.id),
+            )
+            # Special command from interactive mode: save, then ask about this track again
+            if spotify_id != "__SAVE_CACHE__":
+                break
+            if dry_run:
+                print("Dry run: matches are not saved")
+            else:
+                self.mapping_cache.save_cache()
+                print("Cache saved!")
+
+        # Only a track the user picked is manual: in --interactive most matches are still
+        # made automatically
+        manual = interactive and getattr(self.spotify, "last_match_manual", False) is True
+        self._cache_track_result(track, spotify_id, manual, dry_run)
+        if spotify_id:
+            self.new_matches[spotify_id] = manual
+        return spotify_id
 
     def _cache_track_result(
         self,
         track: Track,
         spotify_id: Optional[str],
-        interactive: bool = False,
+        manual: bool = False,
         dry_run: bool = False,
     ) -> None:
         """
@@ -319,17 +343,12 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods,too-many-in
         Args:
             track: Rekordbox track that was searched for
             spotify_id: Spotify track ID if found, None otherwise
-            interactive: Whether this was from interactive mode
+            manual: Whether the user picked this match (--interactive)
             dry_run: If True, suppress detailed failure messages
-
-        Returns:
-            None
         """
         # Cache the result (whether successful or not)
         confidence_score = 1.0 if spotify_id else 0.0
-        algorithm_version = (
-            "manual" if interactive else None
-        )  # Use "manual" for interactive selections
+        algorithm_version = "manual" if manual else None
         self.mapping_cache.set_mapping(track.id, spotify_id, confidence_score, algorithm_version)
 
         if not spotify_id and not dry_run:  # Only show detailed failures when not in dry-run
@@ -448,6 +467,30 @@ class PlaylistSyncService:  # pylint: disable=too-few-public-methods,too-many-in
                 cleaned_name = cleaned_name.replace("  ", " ")
 
         return cleaned_name
+
+    def _skip_clashing_names(self, playlists: List[Playlist]) -> List[Playlist]:
+        """Drop playlists whose Spotify name an earlier playlist already uses, with a warning."""
+        seen: Dict[str, Playlist] = {}
+        kept = []
+        for playlist in playlists:
+            name = self.playlist_prefix + self._clean_playlist_name(playlist.full_name())
+            if name in seen:
+                click.echo(
+                    f"WARNING: '{playlist.full_name()}' gets the same Spotify name '{name}' as "
+                    f"'{seen[name].full_name()}'. Skipping it: rename one of them."
+                )
+                continue
+            seen[name] = playlist
+            kept.append(playlist)
+        return kept
+
+    def _all_playlists_including_empty(self, playlists: List[Playlist]) -> List[Playlist]:
+        """Every playlist and folder in the tree, empty or not."""
+        result = []
+        for playlist in playlists:
+            result.append(playlist)
+            result.extend(self._all_playlists_including_empty(playlist.children or []))
+        return result
 
     def _get_all_playlists_recursive(self, playlists: List[Playlist]) -> List[Playlist]:
         """

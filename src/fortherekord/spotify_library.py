@@ -51,6 +51,8 @@ class SpotifyLibrary:
         self.config = config or {}
         self.sp: Optional[spotipy.Spotify] = None
         self.user_id = None
+        # Whether the last search_track result was picked by the user (--interactive)
+        self.last_match_manual = False
         self.country: Optional[str] = None  # The user's Spotify market, used for searches
 
         self._authenticate()
@@ -209,10 +211,12 @@ class SpotifyLibrary:
             exclude_ids: Spotify track IDs never to return (matches the user rejected)
 
         Returns:
-            Spotify track ID if found, None otherwise
+            Spotify track ID if found, None otherwise. last_match_manual says whether the
+            user picked it (True) or it was matched automatically (False).
         """
         if not self.sp:
             raise RuntimeError("Spotify client not authenticated")
+        self.last_match_manual = False
 
         # Simple free text search - just combine title and artist (clean dots from artists)
         clean_artists = artists.replace(".", "")
@@ -224,7 +228,9 @@ class SpotifyLibrary:
         if not items:
             if interactive:
                 print(f"\nNo matches found for: {title} - {artists}")
-            return None
+                return None
+            # The full query can find nothing where a cleaner one finds the track
+            return self._fallback_search(title, artists, excluded)
 
         # Try automatic matching first (even in interactive mode)
         best_score, best_id = self._best_auto_match(title, artists, items)
@@ -246,6 +252,7 @@ class SpotifyLibrary:
             return self._fallback_search(title, artists, excluded)
 
         # Interactive mode: show options and let user choose
+        self.last_match_manual = True
         return self._interactive_track_selection(title, artists, items[:5])
 
     def get_liked_status(self, track_ids: List[str]) -> dict[str, bool]:

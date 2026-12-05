@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from typing import Dict, Any
+from typing import Any, Dict
 import yaml
 
 
@@ -23,53 +23,45 @@ def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
     Raises:
         ConfigValidationError: If configuration is invalid
     """
-    # Validate rekordbox_library_path
-    if "rekordbox_library_path" in config:
-        if not isinstance(config["rekordbox_library_path"], str):
-            raise ConfigValidationError(
-                f"rekordbox_library_path must be a string, got "
-                f"{type(config['rekordbox_library_path']).__name__}"
-            )
+    rekordbox = config.get("rekordbox") or {}
+    if "library_path" in rekordbox and not isinstance(rekordbox["library_path"], str):
+        raise ConfigValidationError(
+            f"rekordbox.library_path must be a string, got "
+            f"{type(rekordbox['library_path']).__name__}"
+        )
 
-    # Validate replace_in_title - must be a list of dictionaries
-    if "replace_in_title" in config:
-        replace_config = config["replace_in_title"]
-
-        if not isinstance(replace_config, list):
-            raise ConfigValidationError(
-                f'replace_in_title must be a list of dictionaries with "from"/"to" keys, '
-                f"got {type(replace_config).__name__}. "
-                f'Example: [{{"from": " (Original Mix)", "to": ""}}, '
-                f'{{"from": " (Extended Mix)", "to": " (ext)"}}]'
-            )
-
-        # Validate list contents
-        for i, replacement in enumerate(replace_config):
-            if not isinstance(replacement, dict):
-                raise ConfigValidationError(
-                    f"replace_in_title[{i}] must be a dictionary with 'from'/'to' keys, "
-                    f"got {type(replacement).__name__}"
-                )
-
-            if "from" not in replacement:
-                raise ConfigValidationError(f"replace_in_title[{i}] missing required 'from' key")
-
-            if "to" not in replacement:
-                raise ConfigValidationError(f"replace_in_title[{i}] missing required 'to' key")
-
-            if not isinstance(replacement["from"], str):
-                raise ConfigValidationError(
-                    f"replace_in_title[{i}]['from'] must be a string, "
-                    f"got {type(replacement['from']).__name__}"
-                )
-
-            if not isinstance(replacement["to"], str):
-                raise ConfigValidationError(
-                    f"replace_in_title[{i}]['to'] must be a string, "
-                    f"got {type(replacement['to']).__name__}"
-                )
+    processor = config.get("processor") or {}
+    for key in ("replace_in_title", "replace_in_artist"):
+        if key in processor:
+            _validate_replacements(f"processor.{key}", processor[key])
 
     return config
+
+
+def _validate_replacements(name: str, replace_config: Any) -> None:
+    """A replacement list must be a list of {"from": str, "to": str} dictionaries."""
+    if not isinstance(replace_config, list):
+        raise ConfigValidationError(
+            f'{name} must be a list of dictionaries with "from"/"to" keys, '
+            f"got {type(replace_config).__name__}. "
+            f'Example: [{{"from": " (Original Mix)", "to": ""}}, '
+            f'{{"from": " (Extended Mix)", "to": " (ext)"}}]'
+        )
+
+    for i, replacement in enumerate(replace_config):
+        if not isinstance(replacement, dict):
+            raise ConfigValidationError(
+                f"{name}[{i}] must be a dictionary with 'from'/'to' keys, "
+                f"got {type(replacement).__name__}"
+            )
+        for field in ("from", "to"):
+            if field not in replacement:
+                raise ConfigValidationError(f"{name}[{i}] missing required '{field}' key")
+            if not isinstance(replacement[field], str):
+                raise ConfigValidationError(
+                    f"{name}[{i}]['{field}'] must be a string, "
+                    f"got {type(replacement[field]).__name__}"
+                )
 
 
 def get_config_path() -> Path:
@@ -103,8 +95,17 @@ def load_config() -> Dict[str, Any]:
         validate_config(raw_config)
         return raw_config
 
-    except (FileNotFoundError, yaml.YAMLError, OSError):
-        return {}
+    except yaml.YAMLError as e:
+        # Never treat an unreadable file as missing: the caller would replace it
+        mark = getattr(e, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        problem = getattr(e, "problem", None) or str(e)
+        raise ConfigValidationError(
+            f"Could not read {config_path}{where}: {problem}. "
+            "Fix the file; it has not been changed."
+        ) from e
+    except OSError as e:
+        raise ConfigValidationError(f"Could not read {config_path}: {e}") from e
     except ConfigValidationError as e:
         # Re-raise with context about the config file
         raise ConfigValidationError(f"Invalid configuration in {config_path}: {e}") from e

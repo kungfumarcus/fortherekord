@@ -150,7 +150,7 @@ class Collection:
             # Use enhanced_title if available, otherwise use regular title
             # (same logic as save and print)
             title_to_save = track.enhanced_title or track.title
-            # Compare what we want to save vs what's currently in database (track.title)
-            if title_to_save != track.title:
+            # Compare what we want to save vs what's currently in database
+            if title_to_save != track.title or track.artists != track.original_artists:
                 changed_tracks.append(track)
         return changed_tracks

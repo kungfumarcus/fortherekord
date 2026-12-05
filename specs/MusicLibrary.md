@@ -20,6 +20,8 @@ Collections are returned by source music libraries (like Rekordbox) to enable ef
 **Music Library Interface:**
 - `get_collection()` - Returns a Collection containing all playlists and tracks
 - `save_changes(tracks, dry_run=False)` - Saves track modifications, returns count of changed tracks
+  - A changed artist relinks only that track to an artist record with the new name (an existing one, or a new one), never renaming the shared record other tracks use
+  - A track counts as changed when its title or its artist differs from what was loaded
 - `get_playlists()` - Returns list of all playlists
 - `get_playlist_tracks(playlist_id)` - Returns tracks for a specific playlist
 - `create_playlist(name, tracks)` - Creates new playlist with given tracks

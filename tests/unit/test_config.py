@@ -81,15 +81,15 @@ class TestConfigLoading:
             assert config == {}
 
     def test_load_config_invalid_yaml(self):
-        """Test loading config with invalid YAML."""
+        """Invalid YAML is reported with the file and line, never treated as missing."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as temp_file:
             temp_file.write("invalid: yaml: content: [unclosed")
             temp_file_path = Path(temp_file.name)
 
         try:
             with patch("fortherekord.config.get_config_path", return_value=temp_file_path):
-                config = load_config()
-                assert config == {}
+                with pytest.raises(ConfigValidationError, match="line 1"):
+                    load_config()
         finally:
             cleanup_temp_file(temp_file_path)
 
@@ -228,64 +228,68 @@ class TestConfigValidation:
 
     def test_validate_invalid_library_path_type(self):
         """Test validation fails for non-string library path."""
-        config = {"rekordbox_library_path": 123}
+        config = {"rekordbox": {"library_path": 123}}
 
         with pytest.raises(
-            ConfigValidationError, match="rekordbox_library_path must be a string, got int"
+            ConfigValidationError, match="rekordbox.library_path must be a string, got int"
         ):
             validate_config(config)
 
     def test_validate_replace_in_title_invalid_list_items(self):
         """Test validation fails for invalid list items in replace_in_title."""
-        config = {"replace_in_title": [" (Original Mix)", " (Extended Mix): (ext)"]}
+        config = {"processor": {"replace_in_title": [" (Original Mix)", " (Extended Mix): (ext)"]}}
 
         with pytest.raises(
-            ConfigValidationError, match="replace_in_title\\[0\\] must be a dictionary"
+            ConfigValidationError, match="processor.replace_in_title\\[0\\] must be a dictionary"
         ):
             validate_config(config)
 
     def test_validate_replace_in_title_invalid_type(self):
         """Test validation fails for invalid replace_in_title type."""
-        config = {"replace_in_title": "not a dict or list"}
+        config = {"processor": {"replace_in_title": "not a dict or list"}}
 
-        with pytest.raises(ConfigValidationError, match="replace_in_title must be a list"):
+        with pytest.raises(
+            ConfigValidationError, match="processor.replace_in_title must be a list"
+        ):
             validate_config(config)
 
     def test_validate_replace_in_title_missing_from_key(self):
         """Test validation fails for missing 'from' key in replace_in_title."""
-        config = {"replace_in_title": [{"to": "value"}]}
+        config = {"processor": {"replace_in_title": [{"to": "value"}]}}
 
         with pytest.raises(
-            ConfigValidationError, match="replace_in_title\\[0\\] missing required 'from' key"
+            ConfigValidationError,
+            match="processor.replace_in_title\\[0\\] missing required 'from' key",
         ):
             validate_config(config)
 
     def test_validate_replace_in_title_missing_to_key(self):
         """Test validation fails for missing 'to' key in replace_in_title."""
-        config = {"replace_in_title": [{"from": "key"}]}
+        config = {"processor": {"replace_in_title": [{"from": "key"}]}}
 
         with pytest.raises(
-            ConfigValidationError, match="replace_in_title\\[0\\] missing required 'to' key"
+            ConfigValidationError,
+            match="processor.replace_in_title\\[0\\] missing required 'to' key",
         ):
             validate_config(config)
 
     def test_validate_replace_in_title_invalid_from_type(self):
         """Test validation fails for non-string 'from' value in replace_in_title."""
-        config = {"replace_in_title": [{"from": 123, "to": "value"}]}
+        config = {"processor": {"replace_in_title": [{"from": 123, "to": "value"}]}}
 
         with pytest.raises(
             ConfigValidationError,
-            match="replace_in_title\\[0\\]\\['from'\\] must be a string, got int",
+            match="processor.replace_in_title\\[0\\]\\['from'\\] must be a string, got int",
         ):
             validate_config(config)
 
     def test_validate_replace_in_title_invalid_to_type(self):
         """Test validation fails for non-string 'to' value in replace_in_title."""
-        config = {"replace_in_title": [{"from": "key", "to": 123}]}
+        config = {"processor": {"replace_in_title": [{"from": "key", "to": 123}]}}
 
         with pytest.raises(
             ConfigValidationError,
-            match="replace_in_title\\[0\\]\\['to'\\] must be a string, got int",
+            match="processor.replace_in_title\\[0\\]\\['to'\\] must be a string, got int",
         ):
             validate_config(config)
 
@@ -325,7 +329,7 @@ class TestConfigValidation:
 
     def test_load_config_with_validation_error(self):
         """Test load_config when validation fails."""
-        invalid_config = {"replace_in_title": ["invalid", "list", "format"]}
+        invalid_config = {"processor": {"replace_in_title": ["invalid", "list", "format"]}}
 
         with patch("fortherekord.config.get_config_path") as mock_path:
             mock_config_path = Path("test_config.yaml")

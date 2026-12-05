@@ -21,3 +21,5 @@ tests/e2e/test-config.yaml
 
 # Application data
 data/
+# Written by test runs
+test_changes_dump.json

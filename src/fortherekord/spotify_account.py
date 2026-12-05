@@ -113,3 +113,8 @@ class SpotifyAccount:
         """Append tracks to a playlist."""
         for batch in batched(track_ids, PLAYLIST_BATCH_SIZE):
             self.sp.playlist_add_items(playlist_id, batch)
+
+    def remove_from_playlist(self, playlist_id: str, track_ids: List[str]) -> None:
+        """Remove every occurrence of these tracks from a playlist."""
+        for batch in batched(track_ids, PLAYLIST_BATCH_SIZE):
+            self.sp.playlist_remove_all_occurrences_of_items(playlist_id, batch)

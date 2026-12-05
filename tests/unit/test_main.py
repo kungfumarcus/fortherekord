@@ -159,11 +159,13 @@ class TestCLIBasics:
 class TestLoadConfig:
     """Test load_config function."""
 
+    @patch("fortherekord.main.get_config_path")
     @patch("fortherekord.main.create_default_config")
     @patch("fortherekord.main.config_load_config")
-    def test_load_config_missing_library_path(self, mock_load_config, mock_create):
-        """Test load_config when rekordbox_library_path is missing."""
+    def test_load_config_missing_library_path(self, mock_load_config, mock_create, mock_path):
+        """With no config file, a default one is created."""
         mock_load_config.return_value = {}
+        mock_path.return_value.exists.return_value = False
 
         with patch("fortherekord.main.click.echo") as mock_echo:
             result = load_config()
@@ -382,11 +384,13 @@ class TestProcessTracks:
 class TestCLIIntegration:
     """Test CLI integration with error handling."""
 
+    @patch("fortherekord.main.get_config_path")
     @patch("fortherekord.main.create_default_config")
     @patch("fortherekord.main.config_load_config")
-    def test_cli_no_config(self, mock_load_config, mock_create_default):
+    def test_cli_no_config(self, mock_load_config, mock_create_default, mock_path):
         """Test CLI when config is missing."""
         mock_load_config.return_value = {}
+        mock_path.return_value.exists.return_value = False
 
         result = run_cli_command([])
         assert_successful_cli_command(result)

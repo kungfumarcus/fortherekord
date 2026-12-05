@@ -9,7 +9,12 @@ from typing import Dict, Optional, Any
 import click
 
 from fortherekord import __version__
-from .config import load_config as config_load_config, create_default_config, get_config_path
+from .config import (
+    ConfigValidationError,
+    create_default_config,
+    get_config_path,
+    load_config as config_load_config,
+)
 from .models import Collection
 from .music_library import MusicLibrary
 from .playlist_sync import PlaylistSyncService
@@ -22,12 +27,20 @@ from .spotify_library import SpotifyLibrary
 
 
 def load_config() -> Optional[Dict[str, Any]]:
-    """Load and validate configuration, creating default if needed."""
-    config = config_load_config()
+    """Load and validate configuration, creating a default one only if there is none."""
+    try:
+        config = config_load_config()
+    except ConfigValidationError as e:
+        click.echo(f"Error: {e}")
+        return None
 
     # Check if rekordbox library path is configured
     if "rekordbox" not in config or not config["rekordbox"].get("library_path"):
         click.echo("Error: rekordbox library_path not configured")
+        if get_config_path().exists():
+            # Never overwrite an existing file: it may hold the Spotify credentials
+            click.echo(f"Add rekordbox.library_path to {get_config_path()} and run again")
+            return None
         click.echo("Creating default config file...")
         create_default_config()
         click.echo(f"Config created at: {get_config_path()}")
@@ -188,10 +201,8 @@ def _sync_spotify(
         sync_service = PlaylistSyncService(rekordbox, spotify, config)
 
         if remap is not None:
-            if remap == "":
-                sync_service.clear_cache()  # Clear all when --remap used with no value
-            else:
-                sync_service.clear_cache(remap)  # Clear specific algorithm
+            # --remap on its own clears everything; a dry run clears in memory only
+            sync_service.clear_cache(remap or None, dry_run=dry_run)
         sync_service.sync_collection(collection, dry_run=dry_run, interactive=interactive)
 
         click.echo("Spotify playlist sync complete.")
@@ -234,9 +245,12 @@ def _fix_spotify_delisted(config: Dict[str, Any], dry_run: bool) -> None:
 @click.option(
     "--remap",
     default=None,
+    is_flag=False,
+    flag_value="",
     help=(
-        "Clear existing track mappings (options: 'basic', 'manual', "
-        "'null' for failed mappings only)"
+        "Clear existing track mappings; on its own clears all (options: 'basic', "
+        "'manual', 'null' for failed mappings only, 'unmatched' for tracks you "
+        "left unmatched)"
     ),
 )
 @click.option(

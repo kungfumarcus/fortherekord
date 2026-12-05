@@ -3,7 +3,7 @@ Reviewing Spotify matches through Liked Songs.
 
 Every track FTR puts in a synced playlist is liked, so a match that is no longer liked
 means the user unliked it on Spotify to say it's wrong. That match is rejected and the
-track is searched again. New matches FTR had to like are added to the review playlist.
+track is left unmatched. New matches FTR had to like are added to the review playlist.
 """
 
 from typing import Dict, List
@@ -36,8 +36,8 @@ class MatchReviewer:
 
     def reject_unliked(self, tracks: List[Track], dry_run: bool = False) -> None:
         """
-        Reject matches the user has unliked, so those tracks are searched again, and
-        allow rejected Spotify tracks the user has liked again to be matched again.
+        Reject matches the user has unliked, leaving those tracks unmatched, and restore
+        rejected Spotify tracks the user has liked again as matches.
         """
         matched: Dict[str, List[Track]] = {}
         for track in tracks:
@@ -65,7 +65,7 @@ class MatchReviewer:
             for spid in unliked:
                 for track in matched[spid]:
                     click.echo(
-                        f"  Rejected, searching again: "
+                        f"  Rejected, left unmatched: "
                         f"{track.original_title} - {track.original_artists}"
                     )
                     if not dry_run:
@@ -76,13 +76,42 @@ class MatchReviewer:
         if changed and not dry_run:
             self.cache.save_cache()
 
+    def remove_unliked_from_review(self, dry_run: bool = False) -> None:
+        """
+        Remove tracks the user has unliked from the review playlist: unliking a track
+        there is how it gets reviewed, so it has nothing left to review.
+        """
+        playlist_id = self.account.find_playlist_id(self.review_playlist_name)
+        if playlist_id is None:
+            return
+        track_ids = list(dict.fromkeys(self.account.playlist_track_ids(playlist_id)))
+        if not track_ids:
+            return
+        liked = self.account.liked_status(track_ids)
+        unliked = [spid for spid in track_ids if not liked.get(spid)]
+        if not unliked:
+            return
+        if len(unliked) > self.max_unlikes_per_sync:
+            click.echo(
+                f"WARNING: {len(unliked)} tracks in '{self.review_playlist_name}' are not in "
+                f"your Liked Songs, more than the {self.max_unlikes_per_sync} allowed in one "
+                "sync. Not removing any. If this is intended, raise "
+                "spotify.max_unlikes_per_sync in config."
+            )
+            click.echo()
+            return
+
+        click.echo(f"Removing {len(unliked)} unliked track(s) from '{self.review_playlist_name}'")
+        if not dry_run:
+            self.account.remove_from_playlist(playlist_id, unliked)
+
     def _unreject_liked(self, rejected: List[str], liked: Dict[str, bool], dry_run: bool) -> bool:
-        """Clear rejections for Spotify tracks the user has liked again."""
+        """Restore Spotify tracks the user has liked again: no longer rejected, matched again."""
         relinked = [spid for spid in rejected if liked.get(spid)]
         for spid in relinked:
-            click.echo(f"Liked again on Spotify, no longer rejected: {spid}")
+            click.echo(f"Liked again on Spotify, matched again: {spid}")
             if not dry_run:
-                self.cache.unreject(spid)
+                self.cache.restore_rejected(spid)
         return bool(relinked)
 
     def like_new_matches(self, new_matches: Dict[str, bool], dry_run: bool = False) -> None:

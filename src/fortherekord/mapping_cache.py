@@ -279,7 +279,7 @@ class MappingCache:
                     rejected=entry.rejected,
                 )
 
-    def clear_all_mappings(self) -> int:
+    def clear_all_mappings(self, save: bool = True) -> int:
         """
         Clear all cached mappings.
 
@@ -291,10 +291,11 @@ class MappingCache:
         cleared_count = len(cleared)
         self.mappings = {k: e for k, e in self.mappings.items() if k not in cleared}
         self._keep_rejections(cleared)
-        self.save_cache()
+        if save:
+            self.save_cache()
         return cleared_count
 
-    def clear_mappings_by_algorithm(self, algorithm_version: str) -> int:
+    def clear_mappings_by_algorithm(self, algorithm_version: str, save: bool = True) -> int:
         """
         Clear cached mappings for a specific algorithm version.
 
@@ -324,7 +325,7 @@ class MappingCache:
         self._keep_rejections(cleared)
         cleared_count = len(cleared)
 
-        if cleared_count > 0:
+        if cleared_count > 0 and save:
             self.save_cache()
 
         return cleared_count

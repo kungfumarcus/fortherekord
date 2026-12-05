@@ -11,6 +11,35 @@ from .models import Collection, Track
 
 _ARTIST_SEPARATORS = r",\s*|&\s*|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+"
 
+# A "[Key]" suffix FTR adds, in any notation Rekordbox shows: classic ("Am", "F#m",
+# "Db", "A#/Bb"), Camelot ("8A", "12B") or Open Key ("6d", "11m")
+_KEY_SUFFIX = re.compile(r"\s*\[(?:[A-G][#b]?(?:/[A-G][#b]?)?m?|(?:1[0-2]|[1-9])[ABdm])\]$")
+
+
+def _replace_once(text: str, text_from: str, text_to: str) -> str:
+    """
+    Replace text_from with text_to, skipping occurrences that are already part of a
+    text_to, so running it again on its own output changes nothing ("feat" -> "feat."
+    leaves "feat." alone instead of making "feat..").
+    """
+    if not text_from or text_from not in text:
+        return text
+    # Where text_from sits inside text_to, e.g. "DJ" at 0 and 3 in "DJ DJ"
+    offsets = [i for i in range(len(text_to)) if text_to.startswith(text_from, i)]
+
+    result = []
+    pos = 0
+    while True:
+        found = text.find(text_from, pos)
+        if found == -1:
+            break
+        already = any(found >= k and text.startswith(text_to, found - k) for k in offsets)
+        result.append(text[pos:found])
+        result.append(text_from if already else text_to)
+        pos = found + len(text_from)
+    result.append(text[pos:])
+    return "".join(result).strip()
+
 
 class MusicLibraryProcessor:
     """Processes and enhances music library track metadata."""
@@ -74,21 +103,14 @@ class MusicLibraryProcessor:
 
     def _apply_text_replacements(self, title: str, artists: str) -> Tuple[str, str]:
         """Apply configured text replacements to title and artists."""
-        # Apply title replacements
         for replacement in self.replace_in_title:
-            text_from = replacement.get("from", "")
-            text_to = replacement.get("to", "")
+            title = _replace_once(title, replacement.get("from", ""), replacement.get("to", ""))
 
-            if text_from in title:
-                title = title.replace(text_from, text_to).strip()
-
-        # Apply artist replacements
         for replacement in self.replace_in_artist:
-            text_from = replacement.get("from", "")
-            text_to = replacement.get("to", "")
-
-            if artists and text_from in artists:
-                artists = artists.replace(text_from, text_to).strip()
+            if artists:
+                artists = _replace_once(
+                    artists, replacement.get("from", ""), replacement.get("to", "")
+                )
 
         return title, artists
 
@@ -182,8 +204,8 @@ class MusicLibraryProcessor:
         """True when a " - suffix" on a title names the track's artist(s)."""
         suffix_lower = suffix_part.lower()
 
-        # Suffix appears in any individual artist
-        if any(suffix_lower in artist.lower() for artist in individual_artists):
+        # Suffix is one of the artists (whole names only: "Live" is not "Oliver")
+        if any(suffix_lower == artist.lower() for artist in individual_artists):
             return True
 
         # Suffix matches the full artist field (case-insensitive)
@@ -195,7 +217,7 @@ class MusicLibraryProcessor:
         if individual_artists:
             suffix_parts = cls._split_artists(suffix_part)
             if len(suffix_parts) > 1 and all(
-                any(sp.lower() in ia.lower() for ia in individual_artists) for sp in suffix_parts
+                any(sp.lower() == ia.lower() for ia in individual_artists) for sp in suffix_parts
             ):
                 return True
 
@@ -214,7 +236,10 @@ class MusicLibraryProcessor:
         # recognized artist right before it meant a key with no matching "- Artist"
         # in front was never stripped, so process_track appended a second "[Key]"
         # on top of it each run.
-        clean_title = re.sub(r"\s*\[([A-G][#b]?/?[m]?)\]$", "", title)
+        # Strip every trailing key, so titles where keys already piled up heal too
+        clean_title = title
+        while _KEY_SUFFIX.search(clean_title):
+            clean_title = _KEY_SUFFIX.sub("", clean_title)
         individual_artists = self._split_artists(artists) if artists else []
 
         # Keep removing " - anything" from the end while the suffix matches a known artist

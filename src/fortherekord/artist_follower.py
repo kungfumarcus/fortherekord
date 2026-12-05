@@ -41,7 +41,7 @@ class ArtistFollower:  # pylint: disable=too-few-public-methods
         data = {key: sorted(values) for key, values in state.items()}
         self.state_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
-    def _artists_by_track(self, tracks: List[Track]) -> Dict[str, List[str]]:
+    def _artists_by_track(self, tracks: List[Track], dry_run: bool) -> Dict[str, List[str]]:
         """Artist IDs for each matched Spotify track, looking up any not yet cached."""
         artists: Dict[str, List[str]] = {}
         for track in tracks:
@@ -54,13 +54,16 @@ class ArtistFollower:  # pylint: disable=too-few-public-methods
             for spid, ids in self.account.track_artist_ids(missing).items():
                 self.cache.set_artists(spid, ids)
                 artists[spid] = ids
-            self.cache.save_cache()
+            if not dry_run:
+                self.cache.save_cache()
         return artists
 
     def update(self, tracks: List[Track], dry_run: bool = False) -> None:
         """Follow qualifying artists and unfollow FTR-followed ones that no longer qualify."""
         counts = Counter(
-            artist for ids in self._artists_by_track(tracks).values() for artist in set(ids)
+            artist
+            for ids in self._artists_by_track(tracks, dry_run).values()
+            for artist in set(ids)
         )
         qualifying = {artist for artist, count in counts.items() if count >= self.threshold}
 
