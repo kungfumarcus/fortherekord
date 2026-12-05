@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Iterable, Iterator, List, Optional, Set
 
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth, CacheFileHandler
@@ -22,6 +22,19 @@ from .config import get_config_path
 
 # Minimum similarity score for a Spotify result to count as a match
 MATCH_THRESHOLD = 0.5
+
+# Search in the user's own country, as the Spotify app does
+SEARCH_MARKET = "from_token"
+
+# Most items per request to Spotify's me/library endpoints, which check, like/unlike and
+# follow/unfollow. Tested: 40 works, 41 returns 400 "Too many uris requested".
+LIBRARY_BATCH_SIZE = 40
+
+
+def batched(items: List[str], size: int) -> Iterator[List[str]]:
+    """Split a list into chunks of at most `size` items."""
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
 
 
 class SpotifyLibrary:
@@ -38,6 +51,7 @@ class SpotifyLibrary:
         self.config = config or {}
         self.sp: Optional[spotipy.Spotify] = None
         self.user_id = None
+        self.country: Optional[str] = None  # The user's Spotify market, used for searches
 
         self._authenticate()
 
@@ -107,8 +121,13 @@ class SpotifyLibrary:
 
     def _authenticate_once(self) -> None:
         """Make one authentication attempt, setting self.sp and self.user_id or raising."""
+        # user-read-private: search in the user's own country (market=from_token)
+        # user-library-modify: like new matches, and swap delisted likes
+        # user-follow-*: follow artists with enough matched tracks
         scope = (
-            "playlist-read-private playlist-modify-public playlist-modify-private user-library-read"
+            "playlist-read-private playlist-modify-public playlist-modify-private "
+            "user-library-read user-library-modify user-read-private "
+            "user-follow-read user-follow-modify"
         )
 
         # Use the new CacheFileHandler approach to avoid deprecation warning
@@ -169,10 +188,17 @@ class SpotifyLibrary:
         if result[0]:
             user_info = result[0]
             self.user_id = user_info["id"]
+            self.country = user_info.get("country")
             return
         raise ValueError("Unknown error during Spotify authentication")
 
-    def search_track(self, title: str, artists: str, interactive: bool = False) -> Optional[str]:
+    def search_track(
+        self,
+        title: str,
+        artists: str,
+        interactive: bool = False,
+        exclude_ids: Optional[Iterable[str]] = None,
+    ) -> Optional[str]:
         """
         Search for a track and return the best result's Spotify ID.
 
@@ -180,6 +206,7 @@ class SpotifyLibrary:
             title: Track title
             artists: Artist name
             interactive: If True, show user multiple options to choose from
+            exclude_ids: Spotify track IDs never to return (matches the user rejected)
 
         Returns:
             Spotify track ID if found, None otherwise
@@ -190,9 +217,10 @@ class SpotifyLibrary:
         # Simple free text search - just combine title and artist (clean dots from artists)
         clean_artists = artists.replace(".", "")
         query = f"{title} {clean_artists}"
-        results = self.sp.search(q=query, type="track", limit=5)
+        results = self.sp.search(q=query, type="track", limit=5, market=SEARCH_MARKET)
 
-        items = results["tracks"]["items"]
+        excluded = set(exclude_ids or ())
+        items = [t for t in results["tracks"]["items"] if t["id"] not in excluded]
         if not items:
             if interactive:
                 print(f"\nNo matches found for: {title} - {artists}")
@@ -215,18 +243,25 @@ class SpotifyLibrary:
 
         # No good automatic match found - try fallback searches with individual artists
         if not interactive:
-            return self._fallback_search(title, artists)
+            return self._fallback_search(title, artists, excluded)
 
         # Interactive mode: show options and let user choose
         return self._interactive_track_selection(title, artists, items[:5])
 
-    def _get_liked_status(self, track_ids: List[str]) -> dict[str, bool]:
-        """Return which of the given tracks are in the user's liked tracks."""
+    def get_liked_status(self, track_ids: List[str]) -> dict[str, bool]:
+        """Return which of the given tracks are in the user's Liked Songs."""
         if not self.sp:
             raise RuntimeError("Spotify client not authenticated")
+        liked_status: dict[str, bool] = {}
+        for batch in batched(track_ids, LIBRARY_BATCH_SIZE):
+            liked_results = self.sp.current_user_saved_tracks_contains(batch)
+            liked_status.update(zip(batch, liked_results))
+        return liked_status
+
+    def _get_liked_status(self, track_ids: List[str]) -> dict[str, bool]:
+        """Liked status for match scoring; all False if the check fails."""
         try:
-            liked_results = self.sp.current_user_saved_tracks_contains(track_ids)
-            return {track_ids[i]: liked_results[i] for i in range(len(track_ids))}
+            return self.get_liked_status(track_ids)
         except Exception as e:  # pylint: disable=broad-exception-caught
             # If checking liked status fails, just continue without the bonus
             print(f"Warning: Could not check liked status: {e}")
@@ -249,7 +284,7 @@ class SpotifyLibrary:
 
             # Apply liked track bonus (+0.1 if track is in user's liked tracks)
             if liked_status.get(track["id"], False):
-                score = min(1.0, score + 0.1)
+                score += 0.1
 
             if score > best_score:
                 best_score = score
@@ -270,13 +305,19 @@ class SpotifyLibrary:
         )
         return clean_title.strip()
 
-    def _score_fallback_query(self, title: str, artists: str, fallback_query: str) -> List[dict]:
+    def _score_fallback_query(
+        self, title: str, artists: str, fallback_query: str, excluded: Set[str]
+    ) -> List[dict]:
         """Run one fallback search and score every result against the original track."""
         if not self.sp:
             raise RuntimeError("Spotify client not authenticated")
-        fallback_results = self.sp.search(q=fallback_query, type="track", limit=5)
+        fallback_results = self.sp.search(
+            q=fallback_query, type="track", limit=5, market=SEARCH_MARKET
+        )
         candidates = []
         for track in fallback_results["tracks"]["items"]:
+            if track["id"] in excluded:
+                continue
             candidate_artists = ", ".join([a["name"] for a in track["artists"]])
             _, _, score = self._calculate_similarity(
                 title, artists, track["name"], candidate_artists
@@ -284,7 +325,7 @@ class SpotifyLibrary:
             candidates.append({"track": track, "score": score, "query": fallback_query})
         return candidates
 
-    def _fallback_search(self, title: str, artists: str) -> Optional[str]:
+    def _fallback_search(self, title: str, artists: str, excluded: Set[str]) -> Optional[str]:
         """Retry the search with a cleaned title and individual artists."""
         clean_title = self._clean_title_for_search(title)
 
@@ -303,7 +344,9 @@ class SpotifyLibrary:
         if clean_title != title:
             fallback_query = f"{clean_title} {clean_artists}"
             print(f"🔄 Trying fallback search (clean title): '{fallback_query}'")
-            all_fallback_candidates += self._score_fallback_query(title, artists, fallback_query)
+            all_fallback_candidates += self._score_fallback_query(
+                title, artists, fallback_query, excluded
+            )
 
         # Fallback 2: Try searching with each complete artist name (only if multiple artists)
         if len(artist_list) > 1:
@@ -311,7 +354,7 @@ class SpotifyLibrary:
                 fallback_query = f"{clean_title} {individual_artist}"
                 print(f"🔄 Trying fallback search: '{fallback_query}'")
                 all_fallback_candidates += self._score_fallback_query(
-                    title, artists, fallback_query
+                    title, artists, fallback_query, excluded
                 )
 
         # Find the best match across ALL fallback searches
@@ -399,8 +442,9 @@ class SpotifyLibrary:
 
         artist_match_bonus = self._artist_match_bonus(norm_artists, candidate_artists_norm)
 
-        # Final score: full track similarity + artist bonus (max 1.0)
-        combined_score = min(1.0, full_track_sim + artist_match_bonus)
+        # Final score: full track similarity + artist bonus. Not capped, so a stronger
+        # match always outranks a weaker one (scores can exceed 1.0)
+        combined_score = full_track_sim + artist_match_bonus
 
         # For display purposes, still calculate individual components
         title_sim = full_track_sim  # Use full track as title similarity for display

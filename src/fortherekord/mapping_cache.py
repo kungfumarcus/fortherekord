@@ -7,8 +7,8 @@ Implements caching layer to avoid repeated API calls for the same tracks.
 import json
 import time
 from pathlib import Path
-from typing import Dict, Optional
-from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, field
 
 from .config import get_config_path
 
@@ -21,12 +21,20 @@ class MappingEntry:
     algorithm_version: str  # Algorithm version used for matching
     confidence_score: float  # Confidence score of the match
     timestamp: float  # When mapping was created
+    # Spotify track IDs the user flagged as wrong for this track; never picked again
+    rejected: List[str] = field(default_factory=list)
+    # Spotify artist IDs of the matched track (filled in for artist following)
+    artists: List[str] = field(default_factory=list)
 
 
 class MappingCache:
     """Manages the track mapping cache."""
 
     ALGORITHM_VERSION = "basic"
+    # A track to search again on the next sync (its rejections survived a --remap)
+    PENDING = "pending"
+    # A track whose match the user rejected: left unmatched, never searched again
+    UNMATCHED = "unmatched"
 
     def __init__(self) -> None:
         """Initialize the mapping cache."""
@@ -59,16 +67,16 @@ class MappingCache:
                         timestamp=time.time(),
                     )
                 elif isinstance(entry_data, dict):
-                    # New format: {"spid": "...", "algo": "v1" or "manual"}
+                    # {"spid": "..." or null, "algo": "basic"/"manual"/"pending"/"unmatched",
+                    #  "rej": [rejected ids], "art": [artist ids]}
                     spotify_id = entry_data["spid"]
-                    algo = entry_data["algo"]
-
-                    # Store with the algorithm version (including "manual")
                     self.mappings[track_id] = MappingEntry(
                         target_track_id=spotify_id,
-                        algorithm_version=algo,  # Keep original algo (basic or manual)
-                        confidence_score=1.0,
+                        algorithm_version=entry_data["algo"],
+                        confidence_score=1.0 if spotify_id else 0.0,
                         timestamp=time.time(),
+                        rejected=list(entry_data.get("rej", [])),
+                        artists=list(entry_data.get("art", [])),
                     )
 
         except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
@@ -80,17 +88,25 @@ class MappingCache:
         """Save current mappings to cache file using compact format."""
         try:
             # Convert MappingEntry objects to compact format
-            data: Dict[str, Optional[Dict[str, str]]] = {}
+            data: Dict[str, Optional[Dict[str, Any]]] = {}
             for track_id, entry in self.mappings.items():
-                if entry.target_track_id is None:
+                if (
+                    entry.target_track_id is None
+                    and not entry.rejected
+                    and entry.algorithm_version not in (self.PENDING, self.UNMATCHED)
+                ):
                     # Failed mapping: just store track_id: null
                     data[track_id] = None
                 else:
-                    # Successful mapping
-                    data[track_id] = {
+                    record: Dict[str, Any] = {
                         "spid": entry.target_track_id,
                         "algo": entry.algorithm_version,
                     }
+                    if entry.rejected:
+                        record["rej"] = entry.rejected
+                    if entry.artists:
+                        record["art"] = entry.artists
+                    data[track_id] = record
 
             with open(self.cache_file, "w", encoding="utf-8") as f:
                 f.write("{\n")
@@ -143,6 +159,7 @@ class MappingCache:
             algorithm_version=algorithm_version,
             confidence_score=confidence_score,
             timestamp=time.time(),
+            rejected=self.get_rejected(rekordbox_track_id),
         )
 
         self.mappings[rekordbox_track_id] = entry
@@ -165,8 +182,102 @@ class MappingCache:
         if cached_entry is None:
             return True  # No cached mapping exists
 
-        # Could add logic here to check if mapping is too old or uses outdated algorithm
-        return False
+        # Only tracks marked pending are searched again; unmatched ones are left alone
+        return cached_entry.algorithm_version == self.PENDING
+
+    def get_rejected(self, rekordbox_track_id: str) -> List[str]:
+        """Spotify track IDs the user has rejected for this Rekordbox track."""
+        entry = self.get_mapping(rekordbox_track_id)
+        return list(entry.rejected) if entry else []
+
+    def find_tracks_matched_to(self, spotify_track_id: str) -> List[str]:
+        """Rekordbox track IDs currently matched to the given Spotify track."""
+        return [
+            track_id
+            for track_id, entry in self.mappings.items()
+            if entry.target_track_id == spotify_track_id
+        ]
+
+    def unreject(self, spotify_track_id: str) -> List[str]:
+        """
+        Allow a previously rejected Spotify track to be matched again.
+
+        Returns the Rekordbox track IDs it was rejected for.
+        """
+        unrejected = []
+        for track_id, entry in self.mappings.items():
+            if spotify_track_id in entry.rejected:
+                entry.rejected.remove(spotify_track_id)
+                unrejected.append(track_id)
+        return unrejected
+
+    def all_rejected(self) -> List[str]:
+        """Every Spotify track ID rejected for any Rekordbox track."""
+        return sorted({spid for entry in self.mappings.values() for spid in entry.rejected})
+
+    def replace_target(self, old_spotify_id: str, new_spotify_id: str) -> List[str]:
+        """
+        Point every match of one Spotify track at another (e.g. a delisted copy at
+        its live replacement). Returns the Rekordbox track IDs that changed.
+        """
+        changed = []
+        for track_id, entry in self.mappings.items():
+            if entry.target_track_id == old_spotify_id:
+                entry.target_track_id = new_spotify_id
+                entry.artists = []  # looked up again for the new track
+                changed.append(track_id)
+        return changed
+
+    def set_artists(self, spotify_track_id: str, artist_ids: List[str]) -> None:
+        """Record the artists of a matched Spotify track."""
+        for entry in self.mappings.values():
+            if entry.target_track_id == spotify_track_id:
+                entry.artists = list(artist_ids)
+
+    def reject_mapping(self, rekordbox_track_id: str, spotify_track_id: str) -> None:
+        """
+        Record that a Spotify track is the wrong match for a Rekordbox track.
+
+        The Spotify track is never picked for this Rekordbox track again, and the
+        Rekordbox track is left unmatched: it is not searched again.
+        """
+        rejected = self.get_rejected(rekordbox_track_id)
+        if spotify_track_id not in rejected:
+            rejected.append(spotify_track_id)
+        self.mappings[rekordbox_track_id] = MappingEntry(
+            target_track_id=None,
+            algorithm_version=self.UNMATCHED,
+            confidence_score=0.0,
+            timestamp=time.time(),
+            rejected=rejected,
+        )
+
+    def restore_rejected(self, spotify_track_id: str) -> List[str]:
+        """
+        The user liked a rejected Spotify track again: it is no longer rejected, and
+        becomes the match again of every track left unmatched by rejecting it.
+
+        Returns the Rekordbox track IDs matched to it again.
+        """
+        restored = []
+        for track_id in self.unreject(spotify_track_id):
+            entry = self.mappings[track_id]
+            if entry.target_track_id is None and entry.algorithm_version == self.UNMATCHED:
+                self.set_mapping(track_id, spotify_track_id, algorithm_version="manual")
+                restored.append(track_id)
+        return restored
+
+    def _keep_rejections(self, cleared: Dict[str, MappingEntry]) -> None:
+        """Re-add cleared tracks that have rejections as pending, so rejections survive."""
+        for track_id, entry in cleared.items():
+            if entry.rejected:
+                self.mappings[track_id] = MappingEntry(
+                    target_track_id=None,
+                    algorithm_version=self.PENDING,
+                    confidence_score=0.0,
+                    timestamp=time.time(),
+                    rejected=entry.rejected,
+                )
 
     def clear_all_mappings(self) -> int:
         """
@@ -175,8 +286,11 @@ class MappingCache:
         Returns:
             Number of mappings that were cleared
         """
-        cleared_count = len(self.mappings)
-        self.mappings.clear()
+        # Tracks the user left unmatched stay unmatched
+        cleared = {k: e for k, e in self.mappings.items() if e.algorithm_version != self.UNMATCHED}
+        cleared_count = len(cleared)
+        self.mappings = {k: e for k, e in self.mappings.items() if k not in cleared}
+        self._keep_rejections(cleared)
         self.save_cache()
         return cleared_count
 
@@ -185,25 +299,30 @@ class MappingCache:
         Clear cached mappings for a specific algorithm version.
 
         Args:
-            algorithm_version: Algorithm version to clear (e.g., "basic", "manual", "null")
+            algorithm_version: Algorithm version to clear (e.g., "basic", "manual", "null",
+                "unmatched"). Tracks the user left unmatched are only cleared by
+                "unmatched", which makes them searched again.
 
         Returns:
             Number of mappings that were cleared
         """
-        original_count = len(self.mappings)
-
         # Filter mappings: for "null", keep non-null entries;
         # for others, keep entries with different algorithm
-        self.mappings = {
-            track_id: entry
-            for track_id, entry in self.mappings.items()
+        kept: Dict[str, MappingEntry] = {}
+        cleared: Dict[str, MappingEntry] = {}
+        for track_id, entry in self.mappings.items():
+            user_unmatched = entry.algorithm_version == self.UNMATCHED
             if (
-                (algorithm_version == "null" and entry.target_track_id is not None)
-                or algorithm_version not in ("null", entry.algorithm_version)
-            )
-        }
+                algorithm_version == "null"
+                and (entry.target_track_id is not None or user_unmatched)
+            ) or algorithm_version not in ("null", entry.algorithm_version):
+                kept[track_id] = entry
+            else:
+                cleared[track_id] = entry
 
-        cleared_count = original_count - len(self.mappings)
+        self.mappings = kept
+        self._keep_rejections(cleared)
+        cleared_count = len(cleared)
 
         if cleared_count > 0:
             self.save_cache()

@@ -15,6 +15,9 @@ from .music_library import MusicLibrary
 from .playlist_sync import PlaylistSyncService
 from .rekordbox_library import RekordboxLibrary
 from .music_library_processor import MusicLibraryProcessor
+from .delisted_fixer import DelistedFixer
+from .mapping_cache import MappingCache
+from .spotify_account import SpotifyAccount
 from .spotify_library import SpotifyLibrary
 
 
@@ -178,17 +181,9 @@ def _sync_spotify(
 ) -> None:
     """Authenticate with Spotify using OAuth and sync the playlists."""
     try:
-        spotify_config = config.get("spotify", {})
-        if not spotify_config.get("client_id") or not spotify_config.get("client_secret"):
-            click.echo("Spotify credentials not configured")
-            click.echo(f"Please add spotify client_id and client_secret to {get_config_path()}")
+        spotify = _connect_spotify(config)
+        if spotify is None:
             return
-
-        spotify = SpotifyLibrary(
-            spotify_config["client_id"], spotify_config["client_secret"], config
-        )
-        click.echo(f"Authenticated with Spotify as user: {spotify.user_id}")
-        click.echo()
 
         sync_service = PlaylistSyncService(rekordbox, spotify, config)
 
@@ -204,6 +199,34 @@ def _sync_spotify(
         click.echo(f"Failed to authenticate with Spotify: {e}")
 
 
+def _connect_spotify(config: Dict[str, Any]) -> Optional[SpotifyLibrary]:
+    """Log in to Spotify, or explain what's missing and return None."""
+    spotify_config = config.get("spotify", {})
+    if not spotify_config.get("client_id") or not spotify_config.get("client_secret"):
+        click.echo("Spotify credentials not configured")
+        click.echo(f"Please add spotify client_id and client_secret to {get_config_path()}")
+        return None
+
+    spotify = SpotifyLibrary(spotify_config["client_id"], spotify_config["client_secret"], config)
+    click.echo(
+        f"Authenticated with Spotify as user: {spotify.user_id} "
+        f"(searching in market: {spotify.country or 'unknown'})"
+    )
+    click.echo()
+    return spotify
+
+
+def _fix_spotify_delisted(config: Dict[str, Any], dry_run: bool) -> None:
+    """Swap delisted tracks in Liked Songs (and FTR's matches) for their live copies."""
+    try:
+        spotify = _connect_spotify(config)
+        if spotify is None:
+            return
+        DelistedFixer(SpotifyAccount(spotify), MappingCache()).run(dry_run=dry_run)
+    except (ValueError, ConnectionError, OSError) as e:
+        click.echo(f"Failed to fix delisted tracks: {e}")
+
+
 @click.command()
 @click.version_option(version=__version__)
 @click.option("--dry-run", is_flag=True, help="Preview changes without making them")
@@ -216,8 +239,16 @@ def _sync_spotify(
         "'null' for failed mappings only)"
     ),
 )
+@click.option(
+    "--fix-spotify-delisted",
+    is_flag=True,
+    help=(
+        "Only swap delisted tracks in your Spotify Liked Songs for their live copies "
+        "(Rekordbox is not touched)"
+    ),
+)
 def cli(
-    dry_run: bool, interactive: bool, remap: Optional[str]
+    dry_run: bool, interactive: bool, remap: Optional[str], fix_spotify_delisted: bool
 ) -> None:  # pylint: disable=too-many-return-statements
     """
     ForTheRekord - Process Rekordbox track metadata.
@@ -227,6 +258,10 @@ def cli(
     try:
         config = load_config()
         if not config:
+            return
+
+        if fix_spotify_delisted:
+            _fix_spotify_delisted(config, dry_run)
             return
 
         try:

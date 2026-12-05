@@ -100,6 +100,8 @@ spotify:
   client_id: "spotify_client_id"
   client_secret: "spotify_client_secret"
   follow_threshold: 3
+  review_playlist: "fortherekord review"   # optional, this is the default
+  max_unlikes_per_sync: 50                 # optional, this is the default
   
 sync_playlists:
   ignore_playlists: ["old school"]
@@ -156,6 +158,47 @@ The application performs these key operations:
 6. **Interactive Mode**: Allows manual track selection when automatic matching fails
 7. **Artist Following**: Automatically follows artists with multiple liked tracks
 8. **Playlist Sync**: Creates/updates/deletes Spotify playlists to match Rekordbox
+9. **Match Review**: Likes every synced match; unlike a track on Spotify to have it re-matched
+
+### Fixing wrong matches
+
+FTR keeps every track in its synced playlists **liked**, which turns the like button into
+a way to tell FTR about wrong matches:
+
+- **New matches** are liked (if not already) and added to **`fortherekord review`** so you
+  can check them. Tracks you pick with `--interactive` are liked but not added. What you
+  do with the review playlist is up to you; FTR only ever adds to it.
+- **Wrong match? Unlike it.** On the next sync the match is rejected (it's never picked
+  for that track again) and the track is searched again; the new match is liked and
+  added to the review playlist. If you like a rejected track again, it's allowed again.
+- As a safety net, if one sync would reject more than 50 matches it rejects none and
+  warns instead (`spotify.max_unlikes_per_sync`).
+
+Rejections are kept in the mapping cache, even through `--remap`.
+
+### Delisted liked tracks
+
+When a label re-releases a track, Spotify delists the old copy but keeps it in your Liked
+Songs, and the app quietly plays the new one. The API only sees the new copy, so FTR
+would think the track isn't liked. Fix this with:
+
+```
+fortherekord --fix-spotify-delisted --dry-run
+fortherekord --fix-spotify-delisted
+```
+
+It reads your Liked Songs and swaps each delisted track for its live copy (likes the new
+one, unlikes the old one, and updates FTR's matches), but only when the live copy is
+certain: Spotify relinks it, or exactly one live, non-compilation copy has the same ISRC.
+Anything else is listed and left alone. Swaps are logged to `DelistedFixLog.jsonl` in the
+config folder. Swapped tracks show as liked today in Liked Songs.
+
+### Artist following
+
+Set `spotify.follow_threshold` to follow every artist with at least that many matched
+tracks in your synced playlists. FTR remembers which artists it followed
+(`FollowedArtists.json`), only ever unfollows those (when they drop below the threshold),
+and never re-follows an artist you unfollowed.
 
 ## End-to-End Testing
 

@@ -32,9 +32,14 @@ def create_service_with_config(mock_rekordbox):
         mock_cache.get_mapping.return_value = None  # Always miss cache for clean tests
         mock_cache.set_mapping.return_value = None
         mock_cache.save_cache.return_value = None
+        mock_cache.get_rejected.return_value = []
         mock_cache_class.return_value = mock_cache
 
         service = PlaylistSyncService(mock_rekordbox, spotify, config)
+
+    # Match review (likes, review playlist) has its own tests in test_match_review.py
+    service.reviewer = Mock()
+    service.follower = None
 
     # Return both service and sp mock for convenient access
     return service, spotify.sp
@@ -78,7 +83,7 @@ class TestPlaylistSyncService:
         collection.playlists = [playlist_to_delete, playlist_normal, playlist_to_skip]
 
         # Mock search results - no match for no_match and skip_this, matches for others
-        def search_side_effect(title, artist, interactive=False):
+        def search_side_effect(title, artist, interactive=False, exclude_ids=None):
             if title == "no_match" or title == "skip_this":
                 return None
             return f"spotify_{title}"
@@ -260,7 +265,7 @@ class TestPlaylistSyncService:
             large_tracks.append(track)
 
         # Mock search - some match, some don't
-        def search_side_effect(title, artist, interactive=False):
+        def search_side_effect(title, artist, interactive=False, exclude_ids=None):
             if "Song 0" in title or "Song 1" in title:
                 return f"spotify_{title.replace(' ', '_')}"
             return None
@@ -286,7 +291,7 @@ class TestPlaylistSyncService:
         # Reset mock and make only first track match
         service.spotify.search_track.reset_mock()
 
-        def small_search_side_effect(title, artist, interactive=False):
+        def small_search_side_effect(title, artist, interactive=False, exclude_ids=None):
             if "Small Song 0" in title:
                 return "spotify_small_song_0"
             return None  # No matches for others
@@ -453,7 +458,9 @@ class TestPlaylistSyncServiceErrorConditions:
             service._sync_single_playlist(playlist, spotify_playlists, progress, dry_run=True)
 
         # Verify the search was called
-        service.spotify.search_track.assert_called_once_with("Test Song", "Test Artist", False)
+        service.spotify.search_track.assert_called_once_with(
+            "Test Song", "Test Artist", False, exclude_ids=[]
+        )
 
     def test_find_spotify_matches_cached_not_found(self, mock_rekordbox):
         """Test _find_spotify_matches with cached 'not found' entries to cover cache miss."""
@@ -501,7 +508,7 @@ class TestPlaylistSyncServiceErrorConditions:
 
         # Verify search was called only for track2
         service.spotify.search_track.assert_called_once_with(
-            "Not Found Song", "Not Found Artist", False
+            "Not Found Song", "Not Found Artist", False, exclude_ids=[]
         )
 
 
